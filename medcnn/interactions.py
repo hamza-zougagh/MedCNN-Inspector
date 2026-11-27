@@ -36,7 +36,7 @@ def interaction_experiment(model, spec, image, layer_name, channels, target_clas
                 values = torch.as_tensor(np.asarray(training_mean)[selected],
                                          device=output.device, dtype=output.dtype)
                 output[:, selected] = values[None, :, None, None]
-        with edit_map(layer, replace):
+        with edit_map(layer, replace, model=model):
             return float(probabilities(logits(model, x), spec)[0, target_class])
     baseline = score([])
     singles = {channel: score([channel]) for channel in channels}

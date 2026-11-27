@@ -30,11 +30,23 @@ def patch_activations(model, spec, recipient, donor, layer_name,
     layer = get_layer(model, layer_name)
     device = device_of(model)
     recipient, donor = recipient[None].to(device), donor[None].to(device)
-    with capture_map(layer) as captured:
+    with capture_map(layer) as donor_captured:
         donor_output = logits(model, donor)
-        donor_map = captured["map"].clone()
+    if donor_captured["calls"] != 1:
+        raise ValueError(
+            f"Layer {layer_name!r} must be invoked exactly once for donor "
+            f"(observed {donor_captured['calls']} calls)"
+        )
+    donor_map = donor_captured["map"]
+
+    with capture_map(layer) as recipient_captured:
         original_output = logits(model, recipient)
-        own_map = captured["map"].clone()
+    if recipient_captured["calls"] != 1:
+        raise ValueError(
+            f"Layer {layer_name!r} must be invoked exactly once for recipient "
+            f"(observed {recipient_captured['calls']} calls)"
+        )
+    own_map = recipient_captured["map"]
     if donor_map.shape != own_map.shape:
         raise ValueError("Donor and recipient activation shapes differ")
     chosen, ys, xs = _slices(own_map.shape, channels, region)
@@ -42,9 +54,9 @@ def patch_activations(model, spec, recipient, donor, layer_name,
         def transform(output):
             output[:, chosen, ys, xs] = source[:, chosen, ys, xs]
         return transform
-    with edit_map(layer, transfer(own_map)):
+    with edit_map(layer, transfer(own_map), model=model):
         control_output = logits(model, recipient)
-    with edit_map(layer, transfer(donor_map)):
+    with edit_map(layer, transfer(donor_map), model=model):
         patched_output = logits(model, recipient)
     if not torch.allclose(control_output, original_output, rtol=0, atol=0):
         raise AssertionError("Same-image patch failed to restore baseline")

@@ -3,12 +3,15 @@
 from io import BytesIO
 from pathlib import Path
 
+import pandas as pd
 import streamlit as st
 import torch
 
 from .catalog import (DatasetHandle, catalog_root, forget_registration,
                       import_dataset, list_datasets, list_models,
                       register_model, validate_pair)
+from .general_experiments import (list_saved_experiments, load_saved_experiment,
+                                  sort_per_image_rows)
 from .workbench import FACTORIES, load_local_factories, load_model, read_spec
 from .workbench_ui import render as render_analysis
 
@@ -161,6 +164,60 @@ def _dataset_form(root):
                 staged.unlink(missing_ok=True)
 
 
+def _saved_experiments(root):
+    st.subheader("Saved experiments")
+    st.caption("Reopen completed dataset experiments from workspace_registry/experiments/ without loading models or running inference.")
+    entries = list_saved_experiments(root)
+    healthy = [entry for entry in entries if entry["ready"]]
+    damaged = [entry for entry in entries if not entry["ready"]]
+    if damaged:
+        st.warning(f"{len(damaged)} saved experiment folder(s) could not be opened because required files are missing or damaged.")
+        with st.expander("Damaged saved runs"):
+            for entry in damaged:
+                st.write(f"- `{entry['run_dir']}`: {entry['error']}")
+    if not healthy:
+        st.info("No saved dataset experiments found in workspace_registry/experiments/.")
+        return
+    selected = st.selectbox(
+        "Saved experiment run",
+        healthy,
+        format_func=lambda entry: entry["label"],
+        key="saved_experiment_select",
+    )
+    try:
+        loaded = load_saved_experiment(selected["path"])
+    except Exception as exc:
+        st.error(f"Could not read saved experiment `{selected['run_dir']}`: {exc}")
+        return
+    config = loaded["config"]
+    summary = loaded["summary"]
+    st.write(
+        f"**Model:** {config.get('model', 'unknown')}  |  "
+        f"**Dataset:** {config.get('dataset', 'unknown')}  |  "
+        f"**Layer:** `{config.get('layer', 'unknown')}`  |  "
+        f"**Intervention:** {config.get('kind', 'unknown')}  |  "
+        f"**Target:** {config.get('target_class', '')}  |  "
+        f"**Run:** `{loaded['run_dir']}`"
+    )
+    if "mean_effect" in summary:
+        st.metric("Mean target probability change", f"{summary['mean_effect']:+.4f}")
+    st.dataframe(pd.DataFrame([summary]), hide_index=True, width="stretch")
+    st.image(loaded["comparison_png"],
+             caption=f"Stored comparison plot ({loaded['run_dir']})")
+    sort_by_abs = st.checkbox(
+        "Sort per-image rows by |effect| (retaining sign)",
+        value=True,
+        key="saved_experiment_sort_abs",
+    )
+    rows = sort_per_image_rows(
+        loaded["per_image"],
+        "abs_effect_desc" if sort_by_abs else "original",
+    )
+    st.dataframe(rows, hide_index=True, width="stretch")
+    with st.expander("Saved configuration (config.json)"):
+        st.json(config)
+
+
 def render():
     load_local_factories()
     root = catalog_root()
@@ -186,56 +243,67 @@ def render():
                 except Exception as exc:
                     st.error(str(exc))
     with dashboard:
-        left, right = st.columns(2)
-        with left:
-            _cards("Registered models", models, "Models")
-        with right:
-            _cards("Registered datasets", datasets, "Datasets")
-        ready_models = [entry for entry in models if entry["ready"]]
-        ready_datasets = [entry for entry in datasets if entry["ready"]]
-        if ready_models and ready_datasets:
-            st.subheader("Pair a model and dataset")
+        if "workspace_view" not in st.session_state and st.query_params.get("view") == "saved":
+            st.session_state["workspace_view"] = "Saved experiments"
+        workspace_view = st.radio(
+            "Workspace view",
+            ("Live analysis", "Saved experiments"),
+            horizontal=True,
+            key="workspace_view",
+        )
+        if workspace_view == "Saved experiments":
+            _saved_experiments(root)
+        else:
             left, right = st.columns(2)
             with left:
-                selected_model = st.selectbox("Model", ready_models,
-                    format_func=lambda entry: entry["name"])
-            selected_spec = read_spec(selected_model["path"])
-            matching = [i for i, entry in enumerate(ready_datasets)
-                        if set(entry["classes"]) <= set(selected_spec.class_names)]
+                _cards("Registered models", models, "Models")
             with right:
-                selected_dataset = st.selectbox("Dataset", ready_datasets,
-                    index=matching[0] if matching else 0,
-                    format_func=lambda entry: entry["name"])
-            pair_key = (selected_model["id"], selected_dataset["id"],
-                        selected_model["path"].stat().st_mtime_ns,
-                        selected_dataset["path"].stat().st_mtime_ns
-                        if selected_dataset["path"] else 0)
-            if st.session_state.get("pair_key") != pair_key:
-                try:
-                    with st.spinner("Checking model outputs, image preprocessing, classes, and splits…"):
-                        if not set(selected_dataset["classes"]) <= set(selected_spec.class_names):
-                            raise ValueError("Dataset labels are absent from the selected model's class names")
-                        model = load_model(selected_spec)
-                        handle = DatasetHandle(selected_dataset)
-                        report = validate_pair(selected_spec, handle, model)
-                    st.session_state.pair_key = pair_key
-                    st.session_state.pair_report = report
-                    st.session_state.pair_handle = handle
-                except Exception as exc:
-                    st.session_state.pop("pair_key", None)
-                    st.error(f"Model–dataset pairing failed: {exc}")
-            if st.session_state.get("pair_key") == pair_key:
-                report = st.session_state.pair_report
-                st.success(f"Ready: {report['model']} + {report['dataset']}")
-                st.caption(" · ".join(f"{split} {count}" for split, count in report["counts"].items()))
-                for warning in report["warnings"]:
-                    st.warning(warning)
-                with st.expander("Compatibility details"):
-                    st.write("**Technical compatibility:** passed model input, output, and label checks")
-                    st.write("**Scientific compatibility:** user declarations and dataset metadata; not independently verified")
-                    st.json(report["scientific_checklist"])
-                    st.json(report["checked"])
-                st.session_state.paired_dataset_id = selected_dataset["id"]
-                render_analysis(selected_model["path"], st.session_state.pair_handle)
-        else:
-            st.info("Add a ready model and dataset to begin analysis.")
+                _cards("Registered datasets", datasets, "Datasets")
+            ready_models = [entry for entry in models if entry["ready"]]
+            ready_datasets = [entry for entry in datasets if entry["ready"]]
+            if ready_models and ready_datasets:
+                st.subheader("Pair a model and dataset")
+                left, right = st.columns(2)
+                with left:
+                    selected_model = st.selectbox("Model", ready_models,
+                        format_func=lambda entry: entry["name"])
+                selected_spec = read_spec(selected_model["path"])
+                matching = [i for i, entry in enumerate(ready_datasets)
+                            if set(entry["classes"]) <= set(selected_spec.class_names)]
+                with right:
+                    selected_dataset = st.selectbox("Dataset", ready_datasets,
+                        index=matching[0] if matching else 0,
+                        format_func=lambda entry: entry["name"])
+                pair_key = (selected_model["id"], selected_dataset["id"],
+                            selected_model["path"].stat().st_mtime_ns,
+                            selected_dataset["path"].stat().st_mtime_ns
+                            if selected_dataset["path"] else 0)
+                if st.session_state.get("pair_key") != pair_key:
+                    try:
+                        with st.spinner("Checking model outputs, image preprocessing, classes, and splits…"):
+                            if not set(selected_dataset["classes"]) <= set(selected_spec.class_names):
+                                raise ValueError("Dataset labels are absent from the selected model's class names")
+                            model = load_model(selected_spec)
+                            handle = DatasetHandle(selected_dataset)
+                            report = validate_pair(selected_spec, handle, model)
+                        st.session_state.pair_key = pair_key
+                        st.session_state.pair_report = report
+                        st.session_state.pair_handle = handle
+                    except Exception as exc:
+                        st.session_state.pop("pair_key", None)
+                        st.error(f"Model–dataset pairing failed: {exc}")
+                if st.session_state.get("pair_key") == pair_key:
+                    report = st.session_state.pair_report
+                    st.success(f"Ready: {report['model']} + {report['dataset']}")
+                    st.caption(" · ".join(f"{split} {count}" for split, count in report["counts"].items()))
+                    for warning in report["warnings"]:
+                        st.warning(warning)
+                    with st.expander("Compatibility details"):
+                        st.write("**Technical compatibility:** passed model input, output, and label checks")
+                        st.write("**Scientific compatibility:** user declarations and dataset metadata; not independently verified")
+                        st.json(report["scientific_checklist"])
+                        st.json(report["checked"])
+                    st.session_state.paired_dataset_id = selected_dataset["id"]
+                    render_analysis(selected_model["path"], st.session_state.pair_handle)
+            else:
+                st.info("Add a ready model and dataset to begin analysis.")

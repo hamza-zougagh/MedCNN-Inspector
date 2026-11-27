@@ -174,11 +174,12 @@ def predict_image(model, x, spec):
 
 
 @torch.inference_mode()
-def discover_layers(model, sample):
-    """Probe named modules once and return 4D tensor outputs with exact shapes."""
-    shapes, handles = {}, []
+def discover_layer_info(model, sample):
+    """Probe named modules once and return 4D shapes and forward invocation counts."""
+    shapes, calls, handles = {}, {}, []
     def record(name):
         def hook(_module, _inputs, output):
+            calls[name] = calls.get(name, 0) + 1
             if isinstance(output, torch.Tensor) and output.ndim == 4:
                 shapes[name] = tuple(int(v) for v in output.shape)
         return hook
@@ -190,7 +191,16 @@ def discover_layers(model, sample):
     finally:
         for handle in handles:
             handle.remove()
-    return shapes
+    return {name: {"shape": shape, "calls": calls.get(name, 1),
+                   "editable": calls.get(name, 1) == 1}
+            for name, shape in shapes.items()}
+
+
+@torch.inference_mode()
+def discover_layers(model, sample):
+    """Probe named modules once and return 4D tensor outputs with exact shapes."""
+    return {name: info["shape"]
+            for name, info in discover_layer_info(model, sample).items()}
 
 
 def get_layer(model, name, compatible=None):
@@ -206,10 +216,11 @@ def get_layer(model, name, compatible=None):
 
 @contextmanager
 def capture_map(layer):
-    captured = {}
+    captured = {"calls": 0}
     def hook(_module, _inputs, output):
         if not isinstance(output, torch.Tensor) or output.ndim != 4:
             raise ValueError("Expected 4D activation")
+        captured["calls"] += 1
         captured["map"] = output.detach().clone()
     handle = layer.register_forward_hook(hook)
     try:
@@ -218,19 +229,139 @@ def capture_map(layer):
         handle.remove()
 
 
+class _EditState:
+    """Identity-based per-context invocation counter (never compared by value)."""
+
+    __slots__ = ("model", "calls")
+
+    def __init__(self, model):
+        self.model = model
+        self.calls = 0
+
+
+class _ModelForwardTracker:
+    """Track top-level forward boundaries for one owning model with try/finally unwinding."""
+
+    def __init__(self, model):
+        self.model = model
+        self.states = []
+        self.depth = 0
+        self._had_instance_forward = "forward" in model.__dict__
+        self._original_forward = model.forward
+
+        def tracked_forward(*args, **kwargs):
+            if self.depth == 0:
+                for state in self.states:
+                    state.calls = 0
+            self.depth += 1
+            try:
+                return self._original_forward(*args, **kwargs)
+            finally:
+                self.depth -= 1
+
+        model.forward = tracked_forward
+
+    def restore(self):
+        if self._had_instance_forward:
+            self.model.forward = self._original_forward
+        else:
+            self.model.__dict__.pop("forward", None)
+
+
+_MODEL_TRACKERS = {}
+
+
+def _acquire_tracker(model, state):
+    key = id(model)
+    tracker = _MODEL_TRACKERS.get(key)
+    if tracker is None:
+        tracker = _ModelForwardTracker(model)
+        _MODEL_TRACKERS[key] = tracker
+    tracker.states.append(state)
+    return tracker
+
+
+def _release_tracker(model, state):
+    key = id(model)
+    tracker = _MODEL_TRACKERS.get(key)
+    if tracker is None:
+        return
+    tracker.states = [item for item in tracker.states if item is not state]
+    if not tracker.states:
+        _MODEL_TRACKERS.pop(key, None)
+        tracker.restore()
+
+
 @contextmanager
-def edit_map(layer, transform):
+def edit_map(layer, transform, model=None):
+    """Edit a single-call 4D layer within the owning model's forward pass.
+
+    Requires `model` (the owning nn.Module) so invocations are counted strictly
+    per top-level forward of that model and unwound reliably on exceptions.
+    """
+    if model is None:
+        raise ValueError(
+            "edit_map() requires the owning `model` (`edit_map(layer, transform, model=model)`) "
+            "so layer invocations are counted per model forward."
+        )
+    if not isinstance(model, nn.Module) or not any(module is layer for module in model.modules()):
+        raise ValueError("Selected layer must be a submodule of the provided model")
+
+    state = _EditState(model)
+    tracker = _acquire_tracker(model, state)
+
     def hook(_module, _inputs, output):
+        if tracker.depth == 0:
+            return output
         if not isinstance(output, torch.Tensor) or output.ndim != 4:
             raise ValueError("Expected 4D activation")
+        state.calls += 1
+        if state.calls > 1:
+            raise ValueError(
+                f"Cannot edit a module invoked multiple times in one forward pass "
+                f"(invocation {state.calls}); edits to reused modules are ambiguous."
+            )
         changed = output.clone()
         transform(changed)
         return changed
-    handle = layer.register_forward_hook(hook)
+
+    try:
+        handle = layer.register_forward_hook(hook)
+    except Exception:
+        _release_tracker(model, state)
+        raise
     try:
         yield
     finally:
-        handle.remove()
+        hook_error = None
+        try:
+            handle.remove()
+        except Exception as exc:
+            hook_error = exc
+        tracker_error = None
+        try:
+            _release_tracker(model, state)
+        except Exception as exc:
+            tracker_error = exc
+        if hook_error is not None:
+            raise hook_error
+        if tracker_error is not None:
+            raise tracker_error
+
+
+@torch.inference_mode()
+def assert_single_call_layer(model, layer, sample):
+    """Verify a module is invoked exactly once during a single forward pass."""
+    with capture_map(layer) as captured:
+        logits(model, sample.to(device_of(model)))
+    if captured["calls"] > 1:
+        raise ValueError(
+            f"Cannot edit a module invoked {captured['calls']} times in one forward pass; "
+            "edits to reused modules are ambiguous."
+        )
+    if captured["calls"] == 0:
+        raise ValueError("Selected layer was not invoked during forward pass")
+    return captured["map"]
 
 
 def image_digest(image_bytes):

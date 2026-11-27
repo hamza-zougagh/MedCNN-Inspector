@@ -77,7 +77,7 @@ def concept_intervention(model, spec, image, layer_name, direction,
                 raise ValueError("Concept direction width differs from layer")
             values = torch.as_tensor(vector, device=output.device, dtype=output.dtype)
             output += scale * values[None, :, None, None]
-        with edit_map(layer, edit):
+        with edit_map(layer, edit, model=model):
             return float(probabilities(logits(model, x), spec)[0, target_class])
     baseline = score()
     positive, negative = score(direction, alpha), score(direction, -alpha)

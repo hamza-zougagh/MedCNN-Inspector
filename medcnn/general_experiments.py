@@ -18,14 +18,15 @@ import matplotlib.pyplot as plt
 
 import numpy as np
 import pandas as pd
+from PIL import Image
 import torch
 
 from .concepts import concept_intervention, fit_concept
 from .feature_discovery import extract_bank
 from .patching import patch_activations
 from .utils import file_hash
-from .workbench import (device_of, edit_map, get_layer, logits, predict_image,
-                        preprocess, probabilities)
+from .workbench import (assert_single_call_layer, device_of, edit_map, get_layer,
+                        logits, predict_image, preprocess, probabilities)
 
 
 def bootstrap_ci(values, seed=42, draws=500, confidence=.95):
@@ -136,6 +137,18 @@ def _trial_positions(dataset, kind, target, sample_size, repeats, rng):
     return trials
 
 
+def _rank_ablation_channels(values, positive_count, channel_count):
+    """Rank channels by standardized target-versus-rest mean difference (deterministic ties)."""
+    values = np.asarray(values, dtype=float)
+    positive_values = values[:positive_count]
+    negative_values = values[positive_count:]
+    scale = np.maximum(values.std(axis=0), 1e-6)
+    association = (positive_values.mean(axis=0) -
+                   negative_values.mean(axis=0)) / scale
+    selected = np.argsort(-association, kind="stable")[:channel_count].astype(int).tolist()
+    return selected, association
+
+
 @torch.inference_mode()
 def _ablate(model, spec, image, layer, channels, method, train_mean):
     def replace(output):
@@ -145,7 +158,7 @@ def _ablate(model, spec, image, layer, channels, method, train_mean):
             values = torch.as_tensor(train_mean[channels], device=output.device,
                                      dtype=output.dtype)
             output[:, channels] = values[None, :, None, None]
-    with edit_map(layer, replace):
+    with edit_map(layer, replace, model=model):
         result = probabilities(logits(model, image[None].to(device_of(model))), spec)[0]
     return result.detach().cpu().numpy()
 
@@ -170,6 +183,7 @@ def run_experiment(model, spec, dataset, layer_name, target_class,
     test_positions = _trial_positions(dataset, kind, target, sample_size, repeats, rng)
     unique_test = sorted(set(position for trial in test_positions for position in trial))
     test_items, test_digests = _load_items(dataset, spec, "test", unique_test)
+    probe_map = assert_single_call_layer(model, layer, test_items[0][1][None])
     lookup = dict(zip(unique_test, test_items))
     named_digests = {"test": test_digests}
     reference_ids, probe_ids = [], []
@@ -190,12 +204,7 @@ def run_experiment(model, spec, dataset, layer_name, target_class,
             if not 1 <= channel_count < width:
                 raise ValueError("Random-channel control needs at least one unselected channel")
             train_mean = values.mean(axis=0)
-            positive_values = values[:len(positive)]
-            negative_values = values[len(positive):]
-            scale = np.maximum(values.std(axis=0), 1e-6)
-            association = (positive_values.mean(axis=0) -
-                           negative_values.mean(axis=0)) / scale
-            selected = np.argsort(-association)[:channel_count].astype(int).tolist()
+            selected, _ = _rank_ablation_channels(values, len(positive), channel_count)
         else:
             val_positive, val_negative = _choose_balanced(
                 dataset, "val", target, min(reference_size, 16), seed + 19, 1)
@@ -214,12 +223,7 @@ def run_experiment(model, spec, dataset, layer_name, target_class,
             probe_metrics = {"validation_accuracy": fitted["evaluation_accuracy"],
                              "validation_roc_auc": fitted["evaluation_roc_auc"]}
     if kind == "patching":
-        with torch.inference_mode():
-            width = None
-            from .workbench import capture_map
-            with capture_map(layer) as captured:
-                logits(model, test_items[0][1][None].to(device_of(model)))
-                width = int(captured["map"].shape[1])
+        width = int(probe_map.shape[1])
         selected = list(range(width)) if channels is None else sorted(set(map(int, channels)))
         if not selected or selected[0] < 0 or selected[-1] >= width or len(selected) > 16:
             raise ValueError("Choose 1–16 valid patch channels")
@@ -354,3 +358,238 @@ def save_experiment(raw, report, configuration, root="workspace_registry"):
                     raise RuntimeError("Experiment staging directory escaped the registry")
                 shutil.rmtree(stage)
     raise RuntimeError("Too many saved runs share this configuration")
+
+
+_SAVED_FILES = ("config.json", "summary.json", "per_image.csv", "comparison.png")
+_PNG_HEADER = b"\x89PNG\r\n\x1a\n"
+_SUMMARY_NUMERIC_FIELDS = (
+    "mean_effect", "mean_absolute_effect", "effect_ci_low", "effect_ci_high",
+    "mean_random_effect", "mean_paired_control_difference",
+    "control_difference_ci_low", "control_difference_ci_high",
+    "mean_baseline_control_error", "between_image_sd",
+    "unique_test_images", "trials",
+)
+_SUMMARY_OPTIONAL_NUMERIC_FIELDS = (
+    "between_trial_sd", "image_sign_consistency", "trial_sign_consistency",
+    "validation_accuracy", "validation_roc_auc",
+)
+
+
+def _is_finite_number(value):
+    return (isinstance(value, (int, float, np.integer, np.floating))
+            and not isinstance(value, bool) and np.isfinite(value))
+
+
+def _validate_summary(summary):
+    if not isinstance(summary, dict):
+        raise ValueError("summary.json must be a JSON object")
+    for field in _SUMMARY_NUMERIC_FIELDS:
+        if field in summary and not _is_finite_number(summary[field]):
+            raise ValueError(f"Malformed summary.json: {field!r} must be a finite number")
+    for field in _SUMMARY_OPTIONAL_NUMERIC_FIELDS:
+        if field in summary and summary[field] is not None and not _is_finite_number(summary[field]):
+            raise ValueError(f"Malformed summary.json: {field!r} must be a finite number or null")
+
+
+def _read_saved_run(path):
+    path = Path(path).resolve()
+    missing = [name for name in _SAVED_FILES if not (path / name).is_file()]
+    if missing:
+        raise ValueError(f"Missing required experiment files: {', '.join(missing)}")
+    config = json.loads((path / "config.json").read_text(encoding="utf-8"))
+    if not isinstance(config, dict):
+        raise ValueError("config.json must be a JSON object")
+    summary = json.loads((path / "summary.json").read_text(encoding="utf-8"))
+    _validate_summary(summary)
+    per_image = pd.read_csv(path / "per_image.csv")
+    if "effect" not in per_image.columns:
+        raise ValueError("per_image.csv is missing the effect column")
+    try:
+        effects = pd.to_numeric(per_image["effect"], errors="raise")
+    except Exception as exc:
+        raise ValueError(f"per_image.csv has non-numeric effect values: {exc}") from exc
+    if not np.isfinite(effects.to_numpy(dtype=float)).all():
+        raise ValueError("per_image.csv contains non-finite effect values")
+    per_image["effect"] = effects.astype(float)
+    png_bytes = (path / "comparison.png").read_bytes()
+    if not png_bytes.startswith(_PNG_HEADER):
+        raise ValueError("comparison.png is missing or not a valid PNG")
+    try:
+        with Image.open(BytesIO(png_bytes)) as img:
+            img.verify()
+    except Exception as exc:
+        raise ValueError(f"comparison.png is corrupted: {exc}") from exc
+    return {
+        "run_dir": path.name,
+        "path": path,
+        "config": config,
+        "summary": summary,
+        "per_image": per_image,
+        "comparison_png": png_bytes,
+    }
+
+
+def list_saved_experiments(root="workspace_registry"):
+    """List saved experiment runs from lightweight metadata (config.json only)."""
+    experiments = Path(root).resolve() / "experiments"
+    if not experiments.is_dir():
+        return []
+    entries = []
+    for path in sorted(experiments.iterdir()):
+        if not path.is_dir() or path.name.startswith("."):
+            continue
+        try:
+            missing = [name for name in _SAVED_FILES if not (path / name).is_file()]
+            if missing:
+                raise ValueError(f"Missing required experiment files: {', '.join(missing)}")
+            config = json.loads((path / "config.json").read_text(encoding="utf-8"))
+            if not isinstance(config, dict):
+                raise ValueError("config.json must be a JSON object")
+            model = str(config.get("model", "unknown"))
+            dataset = str(config.get("dataset", "unknown"))
+            layer = str(config.get("layer", "unknown"))
+            intervention = str(config.get("kind", "unknown"))
+            target_class = str(config.get("target_class", ""))
+            entries.append({
+                "run_dir": path.name,
+                "path": path,
+                "ready": True,
+                "model": model,
+                "dataset": dataset,
+                "layer": layer,
+                "intervention": intervention,
+                "target_class": target_class,
+                "label": f"{model} | {dataset} | {layer} | {intervention} ({path.name})",
+                "error": None,
+            })
+        except Exception as exc:
+            entries.append({
+                "run_dir": path.name,
+                "path": path,
+                "ready": False,
+                "model": "",
+                "dataset": "",
+                "layer": "",
+                "intervention": "",
+                "target_class": "",
+                "label": f"Damaged run ({path.name})",
+                "error": str(exc),
+            })
+    return entries
+
+
+def load_saved_experiment(run_path):
+    """Load a saved experiment run from disk without loading models or running inference."""
+    return _read_saved_run(run_path)
+
+
+def sort_per_image_rows(per_image, sort_by="abs_effect_desc"):
+    """Sort per-image experiment rows while retaining signed effect values."""
+    if sort_by == "original":
+        return per_image.copy()
+    if sort_by == "abs_effect_desc":
+        order = np.argsort(-per_image["effect"].abs().to_numpy(dtype=float), kind="stable")
+        return per_image.iloc[order].reset_index(drop=True)
+    raise ValueError("Choose abs_effect_desc or original")
+
+
+def run_ranking_stability(model, spec, dataset, layer_name, target_class,
+                          k=4, draws=5, seed=42, reference_size=32,
+                          cache_dir="workbench_cache/features", progress=None):
+    """Measure sensitivity of training-split channel ranking across reference draws.
+
+    Reads only training-split images. Reuses the ablation study's balanced
+    target-versus-rest sampler and standardized channel ranking.
+    """
+    if not 0 <= target_class < len(spec.class_names):
+        raise ValueError("Invalid target class")
+    if not 1 <= draws <= 20:
+        raise ValueError("Number of reference draws must be between 1 and 20")
+    if not 4 <= reference_size <= 256:
+        raise ValueError("Training-reference count must be between 4 and 256")
+    if k < 1:
+        raise ValueError("k must be at least 1")
+    get_layer(model, layer_name)
+    target = spec.class_names[target_class]
+    seed_rng = np.random.default_rng(int(seed))
+    draw_seeds = [int(v) for v in seed_rng.integers(0, 2**31 - 1, size=draws)]
+
+    train_cache = {}
+    draw_rows = []
+    reference_sets = set()
+    counts = {}
+    width = None
+
+    for draw_index, draw_seed in enumerate(draw_seeds):
+        positive, negative = _choose_balanced(
+            dataset, "train", target, reference_size, draw_seed, 2
+        )
+        positions = positive + negative
+        reference = []
+        for position in positions:
+            pos = int(position)
+            if pos not in train_cache:
+                image_id, image, label = dataset.item("train", pos)
+                train_cache[pos] = (image_id, preprocess(image, spec), label)
+            reference.append(train_cache[pos])
+        bank = extract_bank(
+            model, spec, layer_name,
+            [(row[0], row[1]) for row in reference],
+            cache_dir=cache_dir,
+        )
+        values = bank["mean"]
+        width = int(values.shape[1])
+        if k > width:
+            raise ValueError(f"k ({k}) exceeds layer channel count ({width})")
+        selected, _ = _rank_ablation_channels(values, len(positive), k)
+        ref_ids = [row[0] for row in reference]
+        reference_sets.add(frozenset(ref_ids))
+        for channel in selected:
+            counts[channel] = counts.get(channel, 0) + 1
+        draw_rows.append({
+            "draw": draw_index,
+            "seed": draw_seed,
+            "reference_size": len(reference),
+            "target_count": len(positive),
+            "other_count": len(negative),
+            "top_k_channels": json.dumps(selected),
+            "reference_ids": json.dumps(ref_ids),
+        })
+        if progress:
+            progress(draw_index + 1, draws)
+
+    draws_df = pd.DataFrame(draw_rows)
+    channel_rows = [
+        {
+            "channel": int(ch),
+            "selection_count": int(counts.get(ch, 0)),
+            "selection_frequency": float(counts.get(ch, 0) / draws),
+        }
+        for ch in range(width)
+    ]
+    channel_rows.sort(key=lambda row: (-row["selection_count"], row["channel"]))
+    channel_df = pd.DataFrame(channel_rows, columns=["channel", "selection_count", "selection_frequency"])
+    configuration = {
+        "study": "channel_ranking_stability",
+        "description": (
+            "Sensitivity of training-split standardized channel ranking to the "
+            "training reference sample. Training-only; separate from test-image "
+            "intervention effect intervals."
+        ),
+        "model": spec.name,
+        "factory": spec.factory,
+        "checkpoint_sha256": file_hash(spec.checkpoint),
+        "dataset": dataset.entry["id"],
+        "layer": layer_name,
+        "target_class": target,
+        "k": int(k),
+        "draws": int(draws),
+        "seed": int(seed),
+        "draw_seeds": draw_seeds,
+        "requested_reference_size": int(reference_size),
+        "actual_reference_sizes": [int(row["reference_size"]) for row in draw_rows],
+        "distinct_reference_sets": len(reference_sets),
+        "top_k_by_draw": [json.loads(row["top_k_channels"]) for row in draw_rows],
+        "reference_ids_by_draw": [json.loads(row["reference_ids"]) for row in draw_rows],
+    }
+    return draws_df, channel_df, configuration

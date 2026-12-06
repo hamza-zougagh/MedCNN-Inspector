@@ -64,11 +64,23 @@ def patch_activations(model, spec, recipient, donor, layer_name,
             "donor": probabilities(donor_output, spec)[0].cpu().numpy(),
             "control": probabilities(control_output, spec)[0].cpu().numpy(),
             "patched": probabilities(patched_output, spec)[0].cpu().numpy(),
+            "original_logits": original_output[0].detach().cpu().numpy(),
+            "donor_logits": donor_output[0].detach().cpu().numpy(),
+            "control_logits": control_output[0].detach().cpu().numpy(),
+            "patched_logits": patched_output[0].detach().cpu().numpy(),
             "channels": chosen, "region": region, "layer": layer_name}
 
 
 def sensitivity_scan(model, spec, recipient, donor, layer_names, target_class,
                      channels_by_layer=None, region=None):
+    """Descriptive single-image (n=1) layer/channel patching scan.
+
+    Because this operates on one recipient-donor pair (n=1), it reports
+    descriptive probability changes only—no inferential p-values or FDR
+    adjustments are computed. For inferential multi-test evaluation across
+    layers or channels, run paired dataset experiments and apply
+    `medcnn.stats.adjust_experiment_pvalues()`.
+    """
     if not 0 <= target_class < len(spec.class_names):
         raise ValueError("Invalid target class")
     rows = []

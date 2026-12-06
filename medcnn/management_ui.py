@@ -2,6 +2,7 @@
 
 from io import BytesIO
 from pathlib import Path
+import tempfile
 
 import pandas as pd
 import streamlit as st
@@ -12,7 +13,8 @@ from .catalog import (DatasetHandle, catalog_root, forget_registration,
                       register_model, validate_pair)
 from .general_experiments import (list_saved_experiments, load_saved_experiment,
                                   sort_per_image_rows)
-from .workbench import FACTORIES, load_local_factories, load_model, read_spec
+from .workbench import (FACTORIES, load_local_factories, load_model,
+                        local_factory_errors, read_spec)
 from .workbench_ui import render as render_analysis
 
 
@@ -42,8 +44,21 @@ def _cards(title, entries, kind):
                 st.error(entry["error"])
 
 
+def _show_local_factory_diagnostics():
+    errors = local_factory_errors()
+    if errors:
+        for item in errors:
+            loc = f"{item['file']}:{item['line']}" if item.get("line") else item["file"]
+            st.warning(
+                f"Custom local factory file `{loc}` failed to load "
+                f"({item['error_type']}: {item['error']}). "
+                "Built-in torchvision architectures remain available."
+            )
+
+
 def _model_form(root):
     st.subheader("Add Model")
+    _show_local_factory_diagnostics()
     st.write("Import a trusted local tensor `state_dict`. Model architecture comes from a registered factory; uploaded Python code is never run.")
     with st.form("add_model_form"):
         name = st.text_input("Model name", placeholder="My trained classifier")
@@ -74,10 +89,14 @@ def _model_form(root):
             if uploaded is not None:
                 if uploaded.size > 1_500_000_000:
                     raise ValueError("Checkpoint exceeds the 1.5 GB local import limit")
-                stage = catalog_root(root) / "checkpoints" / ".uploaded_state_dict.pt"
-                if stage.exists():
-                    raise ValueError("Another model upload is in progress; retry shortly")
-                stage.write_bytes(uploaded.getvalue())
+                with tempfile.NamedTemporaryFile(
+                    dir=catalog_root(root) / "checkpoints",
+                    prefix=".uploaded_state_dict_",
+                    suffix=".pt",
+                    delete=False,
+                ) as tmp:
+                    tmp.write(uploaded.getvalue())
+                    stage = Path(tmp.name)
                 staged, source = stage, stage
             if not source:
                 raise ValueError("Choose a local checkpoint path or upload a state_dict")
@@ -139,10 +158,14 @@ def _dataset_form(root):
                     raise ValueError("ZIP upload exceeds the 1 GB local import limit")
                 source = BytesIO(zip_upload.getvalue())
             if kind == "csv" and csv_upload is not None:
-                stage = catalog_root(root) / "datasets" / ".uploaded_labels.csv"
-                if stage.exists():
-                    raise ValueError("Another CSV import is in progress; retry shortly")
-                stage.write_bytes(csv_upload.getvalue())
+                with tempfile.NamedTemporaryFile(
+                    dir=catalog_root(root) / "datasets",
+                    prefix=".uploaded_labels_",
+                    suffix=".csv",
+                    delete=False,
+                ) as tmp:
+                    tmp.write(csv_upload.getvalue())
+                    stage = Path(tmp.name)
                 staged, source = stage, stage
             if not source:
                 raise ValueError("Provide a folder, ZIP, or CSV source")
@@ -191,31 +214,53 @@ def _saved_experiments(root):
         return
     config = loaded["config"]
     summary = loaded["summary"]
+    provenance = loaded.get("provenance")
+    kind = loaded.get("kind", config.get("kind", "unknown"))
     st.write(
         f"**Model:** {config.get('model', 'unknown')}  |  "
         f"**Dataset:** {config.get('dataset', 'unknown')}  |  "
         f"**Layer:** `{config.get('layer', 'unknown')}`  |  "
-        f"**Intervention:** {config.get('kind', 'unknown')}  |  "
+        f"**Intervention:** {kind}  |  "
         f"**Target:** {config.get('target_class', '')}  |  "
         f"**Run:** `{loaded['run_dir']}`"
     )
-    if "mean_effect" in summary:
-        st.metric("Mean target probability change", f"{summary['mean_effect']:+.4f}")
-    st.dataframe(pd.DataFrame([summary]), hide_index=True, width="stretch")
-    st.image(loaded["comparison_png"],
-             caption=f"Stored comparison plot ({loaded['run_dir']})")
-    sort_by_abs = st.checkbox(
-        "Sort per-image rows by |effect| (retaining sign)",
-        value=True,
-        key="saved_experiment_sort_abs",
-    )
-    rows = sort_per_image_rows(
-        loaded["per_image"],
-        "abs_effect_desc" if sort_by_abs else "original",
-    )
-    st.dataframe(rows, hide_index=True, width="stretch")
+    if provenance is not None:
+        git_short = (provenance.get("git_commit") or "n/a")[:10]
+        ckpt_short = (provenance.get("model", {}).get("checkpoint_sha256") or "n/a")[:12]
+        st.caption(
+            f"Provenance v{provenance.get('schema_version', '?')} · "
+            f"medcnn-inspector {provenance.get('package_version', '?')} · "
+            f"{provenance.get('timestamp_utc', 'n/a')} · "
+            f"device `{provenance.get('device', 'cpu')}` · "
+            f"git `{git_short}` · checkpoint `{ckpt_short}`"
+        )
+    if kind == "ranking_stability":
+        st.dataframe(pd.DataFrame([summary]), hide_index=True, width="stretch")
+        st.write("**Channel selection counts and frequencies**")
+        st.dataframe(loaded["channel_stability"], hide_index=True, width="stretch")
+        st.write("**Top-k channels per training draw**")
+        st.dataframe(loaded["ranking_draws"], hide_index=True, width="stretch")
+    else:
+        if "mean_effect" in summary:
+            st.metric("Mean target probability change", f"{summary['mean_effect']:+.4f}")
+        st.dataframe(pd.DataFrame([summary]), hide_index=True, width="stretch")
+        st.image(loaded["comparison_png"],
+                 caption=f"Stored comparison plot ({loaded['run_dir']})")
+        sort_by_abs = st.checkbox(
+            "Sort per-image rows by |effect| (retaining sign)",
+            value=True,
+            key="saved_experiment_sort_abs",
+        )
+        rows = sort_per_image_rows(
+            loaded["per_image"],
+            "abs_effect_desc" if sort_by_abs else "original",
+        )
+        st.dataframe(rows, hide_index=True, width="stretch")
     with st.expander("Saved configuration (config.json)"):
         st.json(config)
+    if provenance is not None:
+        with st.expander("Saved provenance (provenance.json)"):
+            st.json(provenance)
 
 
 def render():
@@ -224,7 +269,7 @@ def render():
     st.title("MedCNN Inspector")
     st.caption("One workspace for trained 2D CNNs, image datasets, and controlled interpretation experiments.")
     st.warning("Research tool only. Internal interventions can be out of distribution and do not establish clinical meaning.")
-    models, datasets = list_models(root), list_datasets(root)
+    models, datasets = list_models(root), list_datasets(root, verify_files=False)
     dashboard, add_model, import_data, manage = st.tabs(("Workspace", "Add Model",
                                                           "Import Dataset", "Manage"))
     with add_model:
@@ -233,6 +278,7 @@ def render():
         _dataset_form(root)
     with manage:
         st.subheader("Manage local registrations")
+        _show_local_factory_diagnostics()
         st.caption("Forgetting a registration leaves checkpoint and image files on disk.")
         for entry in [*models, *datasets]:
             if entry.get("managed") and st.button(f"Forget {entry['name']}", key=f"forget_{entry['id']}"):

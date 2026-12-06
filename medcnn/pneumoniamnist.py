@@ -4,6 +4,8 @@ import numpy as np
 from sklearn.model_selection import train_test_split
 from torch.utils.data import DataLoader, Dataset
 
+from .utils import workspace_path
+
 MEAN = [0.485, 0.456, 0.406]
 STD = [0.229, 0.224, 0.225]
 
@@ -60,6 +62,9 @@ class MedicalImages(Dataset):
 
 def load_data(root="cache/data", image_size=128, limits=None, seed=42, download=True):
     from medmnist import INFO, PneumoniaMNIST
+
+    if root is None or root == "cache/data":
+        root = workspace_path("cache/data")
 
     metadata = INFO["pneumoniamnist"]
     mapping = {int(k): v for k, v in metadata["label"].items()}

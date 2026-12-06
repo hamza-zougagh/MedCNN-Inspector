@@ -1,0 +1,15 @@
+{
+  "model_spec": "../model_specs/pneumonia_resnet18.json",
+  "dataset": "builtin:pneumoniamnist",
+  "kind": "ablation",
+  "layer": "backbone.layer3",
+  "target_class": "pneumonia",
+  "baseline_mode": "resample",
+  "channel_count": 4,
+  "sample_size": 16,
+  "repeats": 3,
+  "reference_size": 32,
+  "bootstrap_draws": 500,
+  "seed": 42,
+  "device": "cpu"
+}

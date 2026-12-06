@@ -1,6 +1,8 @@
 import hashlib
 import json
+import os
 import random
+import tempfile
 from pathlib import Path
 
 import numpy as np
@@ -18,7 +20,18 @@ def seed_all(seed=42, threads=4):
 def save_json(path, value):
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(value, indent=2, allow_nan=False), encoding="utf-8")
+    payload = json.dumps(value, indent=2, allow_nan=False)
+    fd, tmp_name = tempfile.mkstemp(
+        dir=path.parent, prefix=f".{path.name}.", suffix=".tmp"
+    )
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            stream.write(payload)
+        os.replace(tmp_path, path)
+    except Exception:
+        tmp_path.unlink(missing_ok=True)
+        raise
 
 
 def fingerprint(value):
@@ -31,3 +44,11 @@ def file_hash(path):
         for block in iter(lambda: stream.read(1024 * 1024), b""):
             h.update(block)
     return h.hexdigest()
+
+
+def workspace_path(relative, env_var="MEDCNN_WORKSPACE_DIR"):
+    """Resolve a default workspace/cache path, respecting MEDCNN_WORKSPACE_DIR when set."""
+    override = os.environ.get(env_var, "").strip()
+    if override:
+        return Path(override).resolve() / relative
+    return Path(relative)

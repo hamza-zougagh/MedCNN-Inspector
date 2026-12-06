@@ -2,19 +2,27 @@
 
 import hashlib
 import json
+import os
 from pathlib import Path
+import uuid
 
 import numpy as np
 from sklearn.cluster import KMeans
+from sklearn.decomposition import PCA
 from sklearn.preprocessing import StandardScaler
 import torch
 
-from .utils import file_hash
+from .utils import file_hash, workspace_path
 from .workbench import capture_map, device_of, get_layer, logits, probabilities
+
+
+CACHE_SCHEMA_VERSION = 1
+_BANK_KEYS = ("ids", "mean", "maximum", "peak_yx", "probabilities")
 
 
 def _cache_path(spec, layer_name, items, cache_dir):
     digest = hashlib.sha256()
+    digest.update(f"schema_v{CACHE_SCHEMA_VERSION}".encode())
     digest.update(str(spec.checkpoint.resolve()).encode())
     digest.update(file_hash(spec.checkpoint).encode())
     digest.update(layer_name.encode())
@@ -22,6 +30,34 @@ def _cache_path(spec, layer_name, items, cache_dir):
     for _id, tensor in items:
         digest.update(tensor.contiguous().numpy().tobytes())
     return Path(cache_dir) / f"{digest.hexdigest()[:24]}.npz"
+
+
+def _load_cached_bank(cache):
+    try:
+        with np.load(cache, allow_pickle=False) as data:
+            files = set(data.files)
+            if "schema_version" not in files or not set(_BANK_KEYS) <= files:
+                return None
+            if int(np.asarray(data["schema_version"]).item()) != CACHE_SCHEMA_VERSION:
+                return None
+            return {name: data[name] for name in _BANK_KEYS}
+    except Exception:
+        return None
+
+
+def _save_cached_bank(cache, result):
+    cache.parent.mkdir(parents=True, exist_ok=True)
+    tmp = cache.parent / f".{cache.stem}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp.npz"
+    try:
+        np.savez_compressed(
+            tmp,
+            schema_version=np.asarray(CACHE_SCHEMA_VERSION, dtype=np.int64),
+            **result,
+        )
+        os.replace(tmp, cache)
+    except Exception:
+        tmp.unlink(missing_ok=True)
+        raise
 
 
 @torch.inference_mode()
@@ -33,8 +69,9 @@ def extract_bank(model, spec, layer_name, items, batch_size=8, cache_dir=None, p
         raise ValueError("Image IDs must be unique")
     cache = _cache_path(spec, layer_name, items, cache_dir) if cache_dir else None
     if cache and cache.exists():
-        with np.load(cache, allow_pickle=False) as data:
-            return {name: data[name] for name in data.files}
+        cached = _load_cached_bank(cache)
+        if cached is not None:
+            return cached
     layer = get_layer(model, layer_name)
     means, maxima, positions, scores = [], [], [], []
     with capture_map(layer) as captured:
@@ -55,8 +92,7 @@ def extract_bank(model, spec, layer_name, items, batch_size=8, cache_dir=None, p
               "mean": np.concatenate(means), "maximum": np.concatenate(maxima),
               "peak_yx": np.concatenate(positions), "probabilities": np.concatenate(scores)}
     if cache:
-        cache.parent.mkdir(parents=True, exist_ok=True)
-        np.savez_compressed(cache, **result)
+        _save_cached_bank(cache, result)
     return result
 
 
@@ -82,8 +118,10 @@ def checkpoint_threshold(spec):
         return None
     try:
         payload = torch.load(path, map_location="cpu", weights_only=True)
-    except Exception:
-        return None
+    except Exception as exc:
+        raise ValueError(
+            f"Could not read checkpoint {path.name!r} to check threshold metadata: {exc}"
+        ) from exc
     if not (isinstance(payload, dict) and isinstance(payload.get("state_dict"), dict)):
         return None
     if "threshold" not in payload:
@@ -215,3 +253,77 @@ def cluster_features(bank, clusters=3, seed=42):
     normalized = StandardScaler().fit_transform(bank["mean"])
     assignment = KMeans(n_clusters=clusters, random_state=seed, n_init=10).fit_predict(normalized)
     return assignment
+
+
+def pca_projection(bank, n_components=2):
+    """Project pooled layer activations into 2D PCA coordinates, or return None if rank < n_components."""
+    values = np.asarray(bank["mean"], dtype=float)
+    if values.ndim != 2 or min(values.shape[0], values.shape[1]) < n_components:
+        return None
+    return PCA(n_components=n_components).fit_transform(values)
+
+
+def estimate_training_mean(model, spec, layer_name, dataset=None,
+                           uploaded_items=None, max_samples=32,
+                           cache_dir="workbench_cache/features", progress=None):
+    """Estimate training-split channel means without touching validation or test images."""
+    from .workbench import preprocess
+
+    if cache_dir == "workbench_cache/features":
+        cache_dir = workspace_path("workbench_cache/features")
+
+    if (dataset is not None and getattr(dataset, "kind", None) == "pneumoniamnist"
+            and spec.factory.startswith("medical_") and layer_name.startswith("backbone.")):
+        short = layer_name.removeprefix("backbone.").replace(".", "_")
+        run = spec.checkpoint.parent
+        path = run / "layers" / short / "training_mean.npy"
+        provenance = run / "layers" / short / "provenance.json"
+        if path.exists() and provenance.exists():
+            info = json.loads(provenance.read_text(encoding="utf-8"))
+            if (info.get("checkpoint_sha256") == file_hash(spec.checkpoint)
+                    and info.get("dataset") == "pneumoniamnist"):
+                return np.load(path), [f"saved_train_mean:{path.name}"]
+    if dataset is not None:
+        count = min(int(max_samples), dataset.count("train"))
+        if count < 2:
+            raise ValueError("Training-mean replacement needs at least two training images")
+        positions = np.linspace(0, dataset.count("train") - 1, count, dtype=int)
+        items = [
+            (image_id, preprocess(image, spec))
+            for image_id, image, _ in (dataset.item("train", int(index)) for index in positions)
+        ]
+        bank = extract_bank(
+            model, spec, layer_name, items, cache_dir=cache_dir, progress=progress
+        )
+        return bank["mean"].mean(0), [item[0] for item in items]
+    if not uploaded_items:
+        raise ValueError("Supply training reference images for mean replacement")
+    bank = extract_bank(
+        model, spec, layer_name, uploaded_items, cache_dir=cache_dir, progress=progress
+    )
+    return bank["mean"].mean(0), [item[0] for item in uploaded_items]
+
+
+def activation_overlay_figure(original, activation, channel, peak=None, size=(256, 256)):
+    """Interpolate a single channel activation map and blend it over the original image."""
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
+    values = activation[channel].detach().cpu()[None, None]
+    up = torch.nn.functional.interpolate(
+        values, size=size, mode="bilinear", align_corners=False
+    )[0, 0].numpy()
+    fig, ax = plt.subplots(figsize=(4, 4))
+    ax.imshow(original.resize((size[1], size[0])), cmap="gray")
+    view = ax.imshow(up, cmap="magma", alpha=0.55)
+    if peak is not None:
+        height, width = values.shape[-2:]
+        ax.scatter(
+            [(peak["peak_x"] + 0.5) * size[1] / width],
+            [(peak["peak_y"] + 0.5) * size[0] / height],
+            marker="x", s=80, color="cyan", linewidths=2,
+        )
+    ax.axis("off")
+    fig.colorbar(view, ax=ax, fraction=0.046)
+    return fig

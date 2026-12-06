@@ -21,7 +21,7 @@ from sklearn.model_selection import GroupShuffleSplit, train_test_split
 import torch
 
 from .data import get_dataset
-from .utils import save_json
+from .utils import save_json, workspace_path
 from .workbench import (FACTORIES, ModelSpec, discover_layers, load_local_factories,
                         load_model, logits, preprocess, probabilities, read_spec,
                         device_of)
@@ -39,17 +39,17 @@ def slugify(name):
     return slug[:64]
 
 
-def catalog_root(root="workspace_registry"):
-    root = Path(root).resolve()
+def catalog_root(root=None):
+    root = (workspace_path("workspace_registry") if root is None else Path(root)).resolve()
     (root / "models").mkdir(parents=True, exist_ok=True)
     (root / "checkpoints").mkdir(parents=True, exist_ok=True)
     (root / "datasets").mkdir(parents=True, exist_ok=True)
     return root
 
 
-def list_models(root="workspace_registry", examples="model_specs"):
-    catalog_root(root)
-    paths = list(Path(examples).glob("*.json")) + list((Path(root) / "models").glob("*.json"))
+def list_models(root=None, examples="model_specs"):
+    root = catalog_root(root)
+    paths = list(Path(examples).glob("*.json")) + list((root / "models").glob("*.json"))
     result = []
     for path in sorted(paths):
         try:
@@ -67,7 +67,7 @@ def list_models(root="workspace_registry", examples="model_specs"):
 
 def register_model(name, factory, checkpoint, class_names, input_size,
                    input_channels=3, mean=None, std=None, output_kind="logits",
-                   root="workspace_registry", copy_checkpoint=True, metadata=None):
+                   root=None, copy_checkpoint=True, metadata=None):
     """Validate a trusted factory and restricted checkpoint before publishing a spec."""
     load_local_factories()
     if factory not in FACTORIES:
@@ -101,8 +101,16 @@ def register_model(name, factory, checkpoint, class_names, input_size,
         sample = torch.zeros((1, channels, *spec.input_size))
         with torch.inference_mode():
             prediction = probabilities(logits(model, sample), spec)
-        if prediction.shape != (1, len(classes)) or not discover_layers(model, sample):
-            raise ValueError("The checkpoint is not a compatible 2D classifier")
+        if prediction.shape != (1, len(classes)):
+            raise ValueError(
+                f"Model output width ({prediction.shape[1]}) does not match "
+                f"class_names ({len(classes)})"
+            )
+        if not discover_layers(model, sample):
+            raise ValueError(
+                "Model exposes zero 4D (N, C, H, W) feature-map layers; "
+                "MedCNN Inspector requires a 2D CNN with 4D intermediate activations."
+            )
     finally:
         candidate.unlink(missing_ok=True)
     if copy_checkpoint:
@@ -241,13 +249,15 @@ def _assign_splits(frame, mode, seed, train_fraction, val_fraction):
 
 
 def _image_content_digest(image):
+    # Byte format ("{w}x{h}:" + rgb.tobytes()) is persisted in samples.csv content_sha256;
+    # keep unchanged to preserve backward compatibility with existing dataset registries.
     if image.width * image.height > MAX_IMAGE_PIXELS:
         raise ValueError("Image exceeds the 25-megapixel import limit")
     rgb = image.convert("RGB")
     return sha256(f"{rgb.width}x{rgb.height}:".encode() + rgb.tobytes()).hexdigest()
 
 
-def import_dataset(name, kind, source, root="workspace_registry", image_root=None,
+def import_dataset(name, kind, source, root=None, image_root=None,
                    image_column="image", label_column="label", split_column=None,
                    group_column=None, split_mode="generate", seed=42,
                    train_fraction=.7, val_fraction=.15, progress=None):
@@ -300,7 +310,10 @@ def import_dataset(name, kind, source, root="workspace_registry", image_root=Non
                 lambda value: Path(value).relative_to(stage).as_posix())
         frame.to_csv(stage / "samples.csv", index=False)
         source_description = str(source) if isinstance(source, (str, Path)) else "uploaded ZIP"
-        if kind == "csv" and Path(source).name == ".uploaded_labels.csv":
+        if kind == "csv" and (
+            Path(source).name == ".uploaded_labels.csv"
+            or (Path(source).name.startswith(".uploaded_labels_") and Path(source).suffix == ".csv")
+        ):
             shutil.copy2(source, stage / "source_labels.csv")
             source_description = str(target / "source_labels.csv")
         manifest = {"name": name, "slug": slug, "kind": kind,
@@ -322,7 +335,7 @@ def import_dataset(name, kind, source, root="workspace_registry", image_root=Non
             shutil.rmtree(stage)
 
 
-def list_datasets(root="workspace_registry"):
+def list_datasets(root=None, verify_files=True):
     root = catalog_root(root)
     examples = [{"id": "builtin:pneumoniamnist", "name": "PneumoniaMNIST 64",
                  "classes": ["normal", "pneumonia"], "counts": {"train": 4708,
@@ -331,8 +344,12 @@ def list_datasets(root="workspace_registry"):
     for path in sorted((root / "datasets").glob("*/manifest.json")):
         try:
             manifest = json.loads(path.read_text(encoding="utf-8"))
-            frame = pd.read_csv(path.parent / "samples.csv", dtype=str, keep_default_na=False)
-            ready = all((path.parent / p).is_file() for p in frame.image_path)
+            samples_csv = path.parent / "samples.csv"
+            if verify_files:
+                frame = pd.read_csv(samples_csv, dtype=str, keep_default_na=False)
+                ready = all((path.parent / p).is_file() for p in frame.image_path)
+            else:
+                ready = samples_csv.is_file()
             examples.append({"id": str(path.resolve()), "name": manifest["name"],
                 "classes": manifest["classes"], "counts": manifest["counts"],
                 "ready": ready, "managed": True, "path": path,
@@ -398,6 +415,13 @@ class DatasetHandle:
         if "content_sha256" in self.frame and _image_content_digest(copy) != row.content_sha256:
             raise ValueError(f"Image content changed since import: {row.image_id}; reimport the dataset")
         return f"{split}:{row.image_id}", copy, row.label
+
+    def group_id(self, split, index):
+        if split not in SPLITS or not 0 <= index < self.count(split):
+            raise IndexError("Image position outside split")
+        if self.kind == "pneumoniamnist":
+            return ""
+        return str(self.by_split[split].iloc[index].group_id)
 
 
 def validate_pair(spec, dataset, model):
@@ -467,7 +491,7 @@ def validate_pair(spec, dataset, model):
             "scientific_checklist": checklist}
 
 
-def forget_registration(path, root="workspace_registry"):
+def forget_registration(path, root=None):
     """Remove only managed registration files; leave weights and image files."""
     root = catalog_root(root)
     path = Path(path).resolve()

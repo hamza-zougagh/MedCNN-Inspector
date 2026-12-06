@@ -6,9 +6,11 @@ local tensor state_dict; model files are never executed or unpickled as modules.
 
 from contextlib import contextmanager
 from dataclasses import dataclass
-import hashlib
+import importlib
 import json
 from pathlib import Path
+import threading
+import traceback
 
 import numpy as np
 import torch
@@ -99,6 +101,37 @@ def read_spec(path):
                      raw.get("dataset"), metadata)
 
 
+def _format_state_dict_error(spec, model, state, exc):
+    model_state = model.state_dict()
+    missing = [k for k in model_state if k not in state]
+    unexpected = [k for k in state if k not in model_state]
+    mismatches = []
+    for k in model_state:
+        if k in state and tuple(model_state[k].shape) != tuple(state[k].shape):
+            mismatches.append((k, tuple(state[k].shape), tuple(model_state[k].shape)))
+    parts = [f"Checkpoint weights do not match factory {spec.factory!r} ({len(spec.class_names)} classes)."]
+    if mismatches:
+        preview = "; ".join(f"{k}: checkpoint {got} vs model {exp}" for k, got, exp in mismatches[:4])
+        parts.append(f"Shape mismatch(es): {preview}.")
+        if any(any(tok in k.lower() for tok in ("fc", "classifier", "head")) for k, _, _ in mismatches):
+            parts.append("Hint: check that class_names count matches the trained classifier head output width.")
+        if any(len(got) == 4 and len(exp) == 4 and got[1] != exp[1] for _, got, exp in mismatches):
+            parts.append("Hint: check that input_channels (1 vs 3) matches the model's first convolution.")
+    if missing:
+        shown = ", ".join(missing[:5])
+        extra = f" (+{len(missing) - 5} more)" if len(missing) > 5 else ""
+        parts.append(f"Missing keys ({len(missing)}): {shown}{extra}.")
+    if unexpected:
+        shown = ", ".join(unexpected[:5])
+        extra = f" (+{len(unexpected) - 5} more)" if len(unexpected) > 5 else ""
+        parts.append(f"Unexpected keys ({len(unexpected)}): {shown}{extra}.")
+    if not (mismatches or missing or unexpected):
+        parts.append(str(exc))
+    else:
+        parts.append("Verify the selected factory architecture and checkpoint file.")
+    return " ".join(parts)
+
+
 def load_model(spec, device="cpu"):
     """Load only a tensor state_dict using PyTorch's restricted loader."""
     if device == "cuda" and not torch.cuda.is_available():
@@ -113,7 +146,10 @@ def load_model(spec, device="cpu"):
     ):
         raise ValueError("Checkpoint must contain a tensor state_dict")
     model = FACTORIES[spec.factory](1 if spec.factory.startswith("medical_") else len(spec.class_names))
-    model.load_state_dict(state, strict=True)
+    try:
+        model.load_state_dict(state, strict=True)
+    except RuntimeError as exc:
+        raise ValueError(_format_state_dict_error(spec, model, state, exc)) from exc
     model.eval().to(device)
     return model
 
@@ -133,7 +169,10 @@ def logits(model, x):
     if output.ndim == 1:
         output = output[:, None]
     if output.ndim != 2 or output.shape[0] != x.shape[0]:
-        raise ValueError("Expected N,C classification output")
+        raise ValueError(
+            f"Expected 2D (N, C) classification output matching batch size {x.shape[0]}; "
+            f"got shape {tuple(output.shape)}"
+        )
     return output
 
 
@@ -232,34 +271,45 @@ def capture_map(layer):
 class _EditState:
     """Identity-based per-context invocation counter (never compared by value)."""
 
-    __slots__ = ("model", "calls")
+    __slots__ = ("model", "calls", "thread_id")
 
     def __init__(self, model):
         self.model = model
         self.calls = 0
+        self.thread_id = threading.get_ident()
 
 
 class _ModelForwardTracker:
-    """Track top-level forward boundaries for one owning model with try/finally unwinding."""
+    """Track top-level forward boundaries per thread for one owning model."""
 
     def __init__(self, model):
         self.model = model
         self.states = []
-        self.depth = 0
+        self._local = threading.local()
         self._had_instance_forward = "forward" in model.__dict__
         self._original_forward = model.forward
 
         def tracked_forward(*args, **kwargs):
+            tid = threading.get_ident()
             if self.depth == 0:
-                for state in self.states:
-                    state.calls = 0
-            self.depth += 1
+                for state in list(self.states):
+                    if state.thread_id == tid:
+                        state.calls = 0
+            self.depth = self.depth + 1
             try:
                 return self._original_forward(*args, **kwargs)
             finally:
-                self.depth -= 1
+                self.depth = self.depth - 1
 
         model.forward = tracked_forward
+
+    @property
+    def depth(self):
+        return getattr(self._local, "depth", 0)
+
+    @depth.setter
+    def depth(self, value):
+        self._local.depth = value
 
     def restore(self):
         if self._had_instance_forward:
@@ -269,27 +319,30 @@ class _ModelForwardTracker:
 
 
 _MODEL_TRACKERS = {}
+_MODEL_TRACKERS_LOCK = threading.RLock()
 
 
 def _acquire_tracker(model, state):
     key = id(model)
-    tracker = _MODEL_TRACKERS.get(key)
-    if tracker is None:
-        tracker = _ModelForwardTracker(model)
-        _MODEL_TRACKERS[key] = tracker
-    tracker.states.append(state)
-    return tracker
+    with _MODEL_TRACKERS_LOCK:
+        tracker = _MODEL_TRACKERS.get(key)
+        if tracker is None:
+            tracker = _ModelForwardTracker(model)
+            _MODEL_TRACKERS[key] = tracker
+        tracker.states = [*tracker.states, state]
+        return tracker
 
 
 def _release_tracker(model, state):
     key = id(model)
-    tracker = _MODEL_TRACKERS.get(key)
-    if tracker is None:
-        return
-    tracker.states = [item for item in tracker.states if item is not state]
-    if not tracker.states:
-        _MODEL_TRACKERS.pop(key, None)
-        tracker.restore()
+    with _MODEL_TRACKERS_LOCK:
+        tracker = _MODEL_TRACKERS.get(key)
+        if tracker is None:
+            return
+        tracker.states = [item for item in tracker.states if item is not state]
+        if not tracker.states:
+            _MODEL_TRACKERS.pop(key, None)
+            tracker.restore()
 
 
 @contextmanager
@@ -311,7 +364,7 @@ def edit_map(layer, transform, model=None):
     tracker = _acquire_tracker(model, state)
 
     def hook(_module, _inputs, output):
-        if tracker.depth == 0:
+        if state.thread_id != threading.get_ident() or tracker.depth == 0:
             return output
         if not isinstance(output, torch.Tensor) or output.ndim != 4:
             raise ValueError("Expected 4D activation")
@@ -364,10 +417,35 @@ def assert_single_call_layer(model, layer, sample):
     return captured["map"]
 
 
-def image_digest(image_bytes):
-    return hashlib.sha256(image_bytes).hexdigest()
+_LOCAL_FACTORY_ERRORS = []
 
 
-def load_local_factories():
-    """Import the explicitly editable local registry, never a spec-supplied module."""
-    from . import local_models  # noqa: F401
+def local_factory_errors():
+    """Return structured diagnostic errors from loading trusted local model factories."""
+    return [dict(item) for item in _LOCAL_FACTORY_ERRORS]
+
+
+def load_local_factories(module_name="medcnn.local_models"):
+    """Import the explicitly editable local registry without crashing the app on user errors."""
+    _LOCAL_FACTORY_ERRORS[:] = [
+        item for item in _LOCAL_FACTORY_ERRORS if item.get("module") != module_name
+    ]
+    try:
+        importlib.import_module(module_name)
+        return True
+    except Exception as exc:
+        filename = getattr(exc, "filename", None)
+        lineno = getattr(exc, "lineno", None)
+        if filename is None:
+            frames = traceback.extract_tb(exc.__traceback__)
+            if frames:
+                filename = frames[-1].filename
+                lineno = frames[-1].lineno
+        _LOCAL_FACTORY_ERRORS.append({
+            "module": module_name,
+            "file": str(filename) if filename else module_name,
+            "line": int(lineno) if lineno is not None else None,
+            "error_type": type(exc).__name__,
+            "error": str(exc),
+        })
+        return False

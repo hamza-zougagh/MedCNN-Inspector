@@ -1,6 +1,8 @@
-# MedCNN Inspector
+# MedCNN Inspector (v0.2.0)
 
-MedCNN Inspector is a local workbench for trained **2D PyTorch classification CNNs**. Import a trusted tensor `state_dict`, pair it with an image dataset, explore 4D feature maps, and measure how internal edits change real model predictions. ResNet-18 and DenseNet-121 pneumonia classifiers are available as optional examples.
+MedCNN Inspector is a local workbench and headless CLI for mechanistic interpretability of trained **2D PyTorch classification CNNs**. Import a trusted tensor `state_dict`, pair it with an image dataset, inspect 4D feature maps and confident false positives, and run controlled, reproducible interventions with statistical diagnostics. Optional ResNet-18 and DenseNet-121 pneumonia classifiers are supported as local examples.
+
+> **Research use only:** MedCNN Inspector is **not clinically validated** and is **not intended for medical diagnosis or patient care**. Association, linear decodability, and intervention sensitivity are distinct quantities; internal activation edits can be out of distribution and do not establish clinical or biological disease mechanisms.
 
 ![Unified model and dataset workspace](medcnn/docs/medcnn_workspace.png)
 
@@ -8,7 +10,7 @@ MedCNN Inspector is a local workbench for trained **2D PyTorch classification CN
 
 ## Install → Launch → Import Model → Import Dataset → Analyze
 
-Use **Python 3.14** for the pinned lock file. From the standalone `MedCNN-Inspector/` directory:
+Use **Python 3.14** for the pinned lock file (package supports Python >=3.10). From the `MedCNN-Inspector/` directory:
 
 **Windows PowerShell**
 
@@ -17,6 +19,7 @@ py -3.14 -m venv .venv
 .\.venv\Scripts\python.exe -m pip install --upgrade pip
 .\.venv\Scripts\python.exe -m pip install torch==2.15.0 torchvision==0.29.2 --index-url https://download.pytorch.org/whl/cpu
 .\.venv\Scripts\python.exe -m pip install -r requirements.lock.txt
+.\.venv\Scripts\python.exe -m pip install --no-deps .
 .\.venv\Scripts\python.exe -m streamlit run app.py
 ```
 
@@ -27,39 +30,64 @@ python3.14 -m venv .venv
 .venv/bin/python -m pip install --upgrade pip
 .venv/bin/python -m pip install torch==2.15.0 torchvision==0.29.2 --index-url https://download.pytorch.org/whl/cpu
 .venv/bin/python -m pip install -r requirements.lock.txt
+.venv/bin/python -m pip install --no-deps .
 .venv/bin/python -m streamlit run app.py
 ```
 
-In the parent development workspace, launch `medcnn_app.py` instead of `app.py`. **Launch does not train or prepare pneumonia models.** Missing example checkpoints simply show as unavailable; you can import your own model and dataset immediately. Choosing the built-in PneumoniaMNIST dataset downloads it if needed.
+**Launch does not train or prepare pneumonia models.** Missing example checkpoints show as unavailable; you can import your own model and dataset immediately. Set `MEDCNN_WORKSPACE_DIR` to redirect default `workspace_registry/`, `workbench_cache/`, and `cache/data/` paths to another directory.
 
-## Five-minute walkthrough
+## Key Capabilities in v0.2.0
 
-1. Open **Add Model**. Choose ResNet-18, DenseNet-121, EfficientNet-B0, VGG-16, or a factory registered in your trusted local `medcnn/local_models.py`. Select a local `.pt`/`.pth` tensor `state_dict` or upload it. Enter the exact class order, image dimensions, channels, normalization, and output format. If known, record training provenance and confirm settings against training records.
-2. Open **Import Dataset**. Point to class folders, a ZIP archive, or a CSV with image paths and labels. Use existing train/val/test splits or generate seeded splits. Supply patient/group IDs through CSV when available.
-3. In **Workspace**, select the model and dataset cards. Read the separate **technical compatibility** result and **scientific checklist**. Label names and inference shapes are checked; training-time normalization, class order, and provenance are user declarations.
-4. Choose a feature layer and target class in the sidebar. Inspect architecture, activation maps, top examples, and the single-image patching, concept, or interaction views.
-5. Open **Dataset Experiments**. Choose channel ablation, activation patching, or a class-label concept direction. Set sample size, trials, seed, and controls, then run. Compare paired per-image effects, image-bootstrap intervals, random controls, and stability. Download CSV/PNG/JSON; completed runs also save under `workspace_registry/experiments/`.
+- **Statistical & mechanistic rigor:**
+  - **Probability + logit-space tracking:** Per-image rows and summaries record both target-class probability shifts and logit-space shifts (`baseline_logit`, `intervened_logit`, `logit_effect`, `paired_logit_control_difference`) so interventions masked by sigmoid/softmax saturation remain visible.
+  - **Standardized effect sizes & permutation tests:** Paired Cohen's $d_z$, two-sided paired sign-flip permutation p-values (exact for $n \le 12$, deterministic Monte Carlo for $n > 12$), and Benjamini–Hochberg FDR `fdr_q_value` adjustment across multi-run sweeps.
+  - **Cluster-aware bootstrap:** Automatically resamples at the `group_id` (patient/group) cluster level when supplied group IDs span multiple images (`bootstrap_unit="group_id"`), falling back cleanly to `image_id` otherwise.
+  - **Resample ablation baseline:** Alongside `zero` and `training_mean`, `"resample"` replaces selected channels with a training-split reference image's spatial activation map, preserving spatial structure closer to the activation manifold.
+  - **Concept Explorer null-label control:** `fit_concept()` runs a deterministic shuffled-label permutation baseline on the same digest-disjoint train/eval split (`null_eval_accuracy_mean`, `null_eval_auc_mean`, `decodability_above_null`).
+  - **Channel-ranking stability & reused-module guard:** Training-only ranking stability across repeated draws (reporting every channel including zero-frequency channels) and per-forward hook guards blocking ambiguous edits to modules invoked more than once per forward pass.
+- **Feature Discovery & Activation Patching workflow:**
+  - Browse confident false positives across the entire extracted sample using each binary checkpoint's saved validation threshold (or `argmax` when absent), switch between paired test images and uploaded images, and click **Use as patch donor** to hand off any example directly into single-channel Activation Patching.
+- **Reproducibility, Provenance & Saved Experiments Archive:**
+  - Every saved run writes `provenance.json` (schema v2.0: package version, UTC timestamp, git commit, device, library versions, checkpoint SHA-256, dataset split counts, and config fingerprint) alongside `config.json`, `summary.json`, and CSV/PNG outputs without perturbing deterministic 16-char config fingerprints.
+  - Reopen completed `ablation`, `patching`, `concept`, and `ranking_stability` runs read-only from **Workspace → Saved experiments** (or `/?view=saved`) without loading models or running inference. Legacy v0.1.0-beta archives remain readable.
+- **CPU performance & custom-factory onboarding:**
+  - Batched CPU inference with cached baselines/activation maps delivers ~3–8× speedups on multi-trial runs while preserving numerical equivalence.
+  - Fault-tolerant `medcnn/local_models.py` loading surfaces file/line diagnostics in **Add Model** and **Manage** without crashing the app, and `load_model()` / `register_model()` report actionable diagnostics for key mismatches, classifier head class-count mismatches, non-2D outputs, or zero-4D-layer models.
 
-The pneumonia examples also retain **Controlled Dataset Experiments**, the earlier full-data top/low/random channel study, for continuity with saved results.
+## Headless CLI (`medcnn-run`)
 
-## Inputs and research boundaries
+Run the exact same core experiment, sweep, and provenance comparison engine headlessly (via `medcnn-run` after install, or `python -m medcnn.cli`):
 
-| Input | Accepted form |
+```powershell
+# Single experiment (ablation with zero/training_mean/resample, patching, concept, or ranking_stability)
+.\.venv\Scripts\python.exe -m medcnn.cli experiment --config examples/cli_experiment_example.json --out-dir workspace_registry
+
+# Multi-layer / multi-baseline sweep with Benjamini-Hochberg FDR q-values
+.\.venv\Scripts\python.exe -m medcnn.cli sweep --config examples/cli_sweep_example.json --out-dir workspace_registry
+
+# Compare two saved runs (separating material spec diffs from environment version drift)
+.\.venv\Scripts\python.exe -m medcnn.cli compare workspace_registry/experiments/<run_a> workspace_registry/experiments/<run_b>
+```
+
+See [examples/cli_experiment_example.json](examples/cli_experiment_example.json) and [examples/cli_sweep_example.json](examples/cli_sweep_example.json).
+
+## Architecture Validation Status & Inputs
+
+| Input / Backbone | Status & Accepted Form |
 |---|---|
-| Model | Trusted local 2D CNN factory plus a tensor `state_dict`; strict weight matching and `torch.load(..., weights_only=True)`. Uploaded Python code and pickled whole-model modules are not executed. |
-| Dataset | `class/image.png` folders; `train/class/image.png`, `val/class/image.png`, `test/class/image.png`; ZIP of those folders or one CSV manifest; or CSV labels with image paths relative to an image root. |
-| Output | Binary or multiclass classification scores, logits or probabilities, with 4D intermediate `N,C,H,W` maps and 1- or 3-channel images. |
-
-Generated splits use fixed seeds. Supplied group IDs and decoded image contents are checked for cross-split overlap at import. General experiments fit channel statistics and class-label directions on **training** images, evaluate concept probes on **validation** images, and measure interventions on **test** images. Selected image contents are checked again during experiments, including older imports without stored hashes. Repeated trials reuse test images when the test set is small; confidence intervals resample distinct images after averaging repeated appearances.
-
-The model–dataset checklist distinguishes executable compatibility from scientific validity. A `state_dict` cannot prove its preprocessing, class order, training data, or patient identity. Class-label concept directions are **label associations**, not automatically identified clinical concepts. Activation edits can be out of distribution. Neither association nor intervention sensitivity proves a clinical mechanism or supports diagnosis.
+| Built-in backbones (trained examples) | **ResNet-18** and **DenseNet-121** validated with trained local PneumoniaMNIST checkpoints (`medcnn_runs/`). |
+| Built-in backbones (compatibility) | **EfficientNet-B0** and **VGG-16** validated end-to-end on synthetic multiclass fixtures (4D discovery, patching, concept probes, interactions, dataset experiments). Trained medical performance is not established. |
+| Custom factories | Register trusted local `nn.Module` factories in `medcnn/local_models.py` plus a tensor `state_dict` (`torch.load(..., weights_only=True)`). Uploaded Python code and pickled whole-model modules are never executed. |
+| Datasets | `class/image.png` folders; `train/val/test` class folders; ZIP archive; or CSV manifest with optional `split` and `group_id` columns. |
+| Outputs | Binary or multiclass logits or probabilities with 4D `N,C,H,W` intermediate maps and 1- or 3-channel images. |
 
 ## Documentation
 
+- [Changelog](CHANGELOG.md): v0.2.0 and v0.1.0-beta release history.
 - [Advanced setup and model integration](medcnn/docs/ADVANCED.md): trusted custom factories, dataset layouts, example preparation, CLI experiments, and local storage.
-- [Methods and interpretation](medcnn/docs/METHODS.md): controls, confidence intervals, stability, split integrity, and limitations.
+- [Methods and interpretation](medcnn/docs/METHODS.md): statistical controls, logit-space metrics, cluster bootstrap, FDR adjustment, resample ablation, null probes, and limitations.
 - [Validation report](medcnn/docs/VALIDATION.md): executed tests and saved-model checks.
-- [Release audit](medcnn/docs/RELEASE_AUDIT.md): passed checks, remaining limits, and the cross-platform verification gate.
+- [Release audit](medcnn/docs/RELEASE_AUDIT.md): v0.1.0-beta release audit evidence and verification gate.
 
 ## License and attribution
 

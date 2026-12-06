@@ -1,5 +1,6 @@
 """Streamlit workspaces for trusted local 2D CNNs."""
 
+import hashlib
 from io import BytesIO
 import json
 from pathlib import Path
@@ -10,7 +11,6 @@ import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 from PIL import Image
-from sklearn.decomposition import PCA
 import streamlit as st
 import torch
 from torch.utils.data import Subset
@@ -18,17 +18,19 @@ from torch.utils.data import Subset
 from .concepts import concept_intervention, fit_concept
 from .catalog import DatasetHandle
 from .data import get_dataset
-from .feature_discovery import (annotate_examples, checkpoint_threshold,
-                                cluster_features, extract_bank, false_positives,
+from .feature_discovery import (activation_overlay_figure, annotate_examples,
+                                checkpoint_threshold, cluster_features,
+                                estimate_training_mean, extract_bank,
+                                false_positives, pca_projection,
                                 prediction_rule, top_examples)
 from .general_experiments import (run_experiment, run_ranking_stability,
-                                  save_experiment, summary_png)
-from .interactions import interaction_experiment, network_png
+                                  save_experiment, save_ranking_stability, summary_png)
+from .interactions import interaction_experiment, manual_channel_ablation, network_png
 from .patching import patch_activations, sensitivity_scan
 from .studio import png_bytes as studio_png, run_studio
 from .core import LAYERS
 from .pneumoniamnist import loader, stratified_indices
-from .utils import file_hash
+from .utils import file_hash, workspace_path
 from .workbench import (capture_map, device_of, discover_layer_info, discover_layers,
                         get_layer, edit_map, load_local_factories, load_model, logits,
                         predict_image, probabilities, preprocess, read_spec)
@@ -45,7 +47,7 @@ def _uploaded_items(files, spec):
         data = uploaded.getvalue()
         if len(data) > 50_000_000:
             raise ValueError(f"Uploaded image {uploaded.name} exceeds 50 MB")
-        name = f"upload:{uploaded.name}:{__import__('hashlib').sha256(data).hexdigest()[:12]}"
+        name = f"upload:{uploaded.name}:{hashlib.sha256(data).hexdigest()[:12]}"
         with Image.open(BytesIO(data)) as source:
             if source.width * source.height > 25_000_000:
                 raise ValueError(f"Uploaded image {uploaded.name} exceeds 25 megapixels")
@@ -79,20 +81,7 @@ def _select_image(spec, key, default_index=0, dataset=None):
 
 
 def _overlay(original, activation, channel, peak=None):
-    values = activation[channel].detach().cpu()[None, None]
-    up = torch.nn.functional.interpolate(values, size=(256, 256),
-        mode="bilinear", align_corners=False)[0, 0].numpy()
-    fig, ax = plt.subplots(figsize=(4, 4))
-    ax.imshow(original.resize((256, 256)), cmap="gray")
-    view = ax.imshow(up, cmap="magma", alpha=.55)
-    if peak is not None:
-        height, width = values.shape[-2:]
-        ax.scatter([(peak["peak_x"] + .5) * 256 / width],
-                   [(peak["peak_y"] + .5) * 256 / height],
-                   marker="x", s=80, color="cyan", linewidths=2)
-    ax.axis("off")
-    fig.colorbar(view, ax=ax, fraction=.046)
-    return fig
+    return activation_overlay_figure(original, activation, channel, peak=peak)
 
 
 def _figure_png(fig):
@@ -101,49 +90,31 @@ def _figure_png(fig):
     return stream.getvalue()
 
 
-def _config(spec, **kwargs):
+def _config(spec, dataset_id=None, **kwargs):
     return {"model": spec.name, "factory": spec.factory,
             "checkpoint_sha256": file_hash(spec.checkpoint),
-            "paired_dataset": st.session_state.get("paired_dataset_id"),
+            "paired_dataset": dataset_id,
             "preprocessing": {"input_size": spec.input_size,
                 "channels": spec.input_channels, "mean": spec.mean, "std": spec.std},
             **kwargs}
 
 
 def _reference_mean(model, spec, layer_name, dataset=None):
-    if (dataset is not None and dataset.kind == "pneumoniamnist" and
-        spec.factory.startswith("medical_") and layer_name.startswith("backbone.")):
-        short = layer_name.removeprefix("backbone.").replace(".", "_")
-        run = spec.checkpoint.parent
-        path = run / "layers" / short / "training_mean.npy"
-        provenance = run / "layers" / short / "provenance.json"
-        if path.exists() and provenance.exists():
-            info = json.loads(provenance.read_text(encoding="utf-8"))
-            if (info.get("checkpoint_sha256") == file_hash(spec.checkpoint) and
-                info.get("dataset") == "pneumoniamnist"):
-                return np.load(path), [f"saved_train_mean:{path.name}"]
+    cache_dir = workspace_path("workbench_cache/features")
     if dataset is not None:
-        count = min(32, dataset.count("train"))
-        if count < 2:
-            st.error("Training-mean replacement needs at least two training images")
-            return None, []
-        positions = np.linspace(0, dataset.count("train") - 1, count, dtype=int)
+        bar = st.progress(0, text="Preparing training-only reference mean")
         try:
-            items = [(image_id, preprocess(image, spec))
-                     for image_id, image, _ in
-                     (dataset.item("train", int(index)) for index in positions)]
-            bar = st.progress(0, text="Preparing training-only reference mean")
-            try:
-                with st.spinner("Measuring training activations…"):
-                    bank = extract_bank(model, spec, layer_name, items,
-                        cache_dir="workbench_cache/features",
-                        progress=lambda done, total: bar.progress(done / total))
-            finally:
-                bar.empty()
-            return bank["mean"].mean(0), [item[0] for item in items]
+            with st.spinner("Measuring training activations…"):
+                return estimate_training_mean(
+                    model, spec, layer_name, dataset=dataset,
+                    cache_dir=cache_dir,
+                    progress=lambda done, total: bar.progress(done / total),
+                )
         except Exception as exc:
             st.error(f"Could not prepare training reference: {exc}")
             return None, []
+        finally:
+            bar.empty()
     files = st.file_uploader("Training reference images for mean replacement",
         type=("png", "jpg", "jpeg"), accept_multiple_files=True,
         key="wb_training_reference")
@@ -151,9 +122,9 @@ def _reference_mean(model, spec, layer_name, dataset=None):
         st.info("Supply training-split reference images for mean replacement. Uploaded split provenance cannot be verified.")
         return None, []
     items, _ = _uploaded_items(files, spec)
-    bank = extract_bank(model, spec, layer_name, items,
-                        cache_dir="workbench_cache/features")
-    return bank["mean"].mean(0), [item[0] for item in items]
+    return estimate_training_mean(
+        model, spec, layer_name, uploaded_items=items, cache_dir=cache_dir
+    )
 
 
 def _reused_module_notice(layer_name, calls):
@@ -199,17 +170,22 @@ def _dataset_experiments(model, spec, dataset, layer_name, shape, target_index, 
                     )
                 finally:
                     bar.empty()
-                st.session_state.wb_ranking_stability = (stability_key, draws_df, channel_df, config)
+                saved = save_ranking_stability(
+                    draws_df, channel_df, config,
+                    spec=spec, dataset=dataset, device=str(device_of(model)),
+                )
+                st.session_state.wb_ranking_stability = (stability_key, draws_df, channel_df, config, saved)
             except Exception as exc:
                 st.error(f"Ranking stability study failed: {exc}")
         if ("wb_ranking_stability" in st.session_state and
             st.session_state.wb_ranking_stability[0] == stability_key):
-            _, draws_df, channel_df, config = st.session_state.wb_ranking_stability
+            _, draws_df, channel_df, config, saved = st.session_state.wb_ranking_stability
             sizes = config["actual_reference_sizes"]
             size_text = str(sizes[0]) if len(set(sizes)) == 1 else ", ".join(map(str, sizes))
             st.success(
                 f"Completed {config['draws']} training-only draws (actual reference size: {size_text}; "
-                f"distinct reference sets: {config['distinct_reference_sets']} of {config['draws']})."
+                f"distinct reference sets: {config['distinct_reference_sets']} of {config['draws']}). "
+                f"Saved locally to {saved}"
             )
             if config["distinct_reference_sets"] < config["draws"]:
                 st.warning(
@@ -252,7 +228,9 @@ def _dataset_experiments(model, spec, dataset, layer_name, shape, target_index, 
             return
         channel_count = st.slider("Target-associated channels", 1,
             min(16, shape[1] - 1), min(2, shape[1] - 1))
-        method = st.radio("Dataset replacement", ("zero", "training_mean"), horizontal=True)
+        method = st.radio("Dataset replacement", ("zero", "training_mean", "resample"), horizontal=True)
+        if method == "resample":
+            st.caption("Resample replaces selected channels with a training-split reference image's spatial activation map, preserving spatial structure closer to the activation manifold.")
     elif kind == "patching":
         channels = st.multiselect("Patch channels (1–16)", range(shape[1]), default=[0],
             key="dataset_patch_channels")
@@ -279,7 +257,10 @@ def _dataset_experiments(model, spec, dataset, layer_name, shape, target_index, 
                         text=f"Measured {done}/{total} image conditions"))
             finally:
                 bar.empty()
-            saved = save_experiment(raw, report, config)
+            saved = save_experiment(
+                raw, report, config,
+                spec=spec, dataset=dataset, device=str(device_of(model)),
+            )
             st.session_state.wb_dataset_study = (key, raw, report, config, saved)
         except Exception as exc:
             st.error(f"Dataset experiment failed: {exc}")
@@ -297,7 +278,17 @@ def _dataset_experiments(model, spec, dataset, layer_name, shape, target_index, 
         trial_consistency = (f"{report['trial_sign_consistency']:.0%}"
                              if report['trial_sign_consistency'] is not None else "not measurable")
         st.caption(f"{report['evidence_label'].capitalize()}. Image sign consistency {image_consistency}; "
-                   f"trial sign consistency {trial_consistency}. Intervals resample distinct images after averaging repeated appearances.")
+                   f"trial sign consistency {trial_consistency}. "
+                   f"Bootstrap unit: `{report.get('bootstrap_unit', 'image_id')}` (n={report.get('n_units', report['unique_test_images'])}).")
+        if report.get("paired_control_p_value") is not None:
+            dz_text = (f"{report['paired_control_cohens_dz']:+.3f}"
+                       if report.get("paired_control_cohens_dz") is not None else "n/a")
+            logit_text = (f" · Mean logit shift: {report['mean_logit_effect']:+.4f}"
+                          if report.get("mean_logit_effect") is not None else "")
+            st.caption(
+                f"Paired vs. random sign-flip p={report['paired_control_p_value']:.4f} · "
+                f"Paired Cohen's d_z={dz_text}{logit_text}"
+            )
         if report["unique_test_images"] < 20:
             st.warning("Fewer than 20 distinct test images: bootstrap intervals and stability estimates may be unstable.")
         st.dataframe(pd.DataFrame([report]), hide_index=True, width="stretch")
@@ -346,7 +337,7 @@ def render(spec_path, dataset=None):
         st.session_state.wb_threshold = candidate_threshold
         st.session_state.wb_model_identity = identity
         for stale_key in (
-            "wb_shapes", "wb_layer_info", "wb_bank",
+            "wb_shapes", "wb_layer_info", "wb_bank", "wb_discovery_sample",
             "wb_pending_handoff", "wb_patch_donor_override",
             "wb_patch", "wb_scan", "wb_channel_scan",
             "wb_concept", "wb_concept_effect",
@@ -454,11 +445,25 @@ def render(spec_path, dataset=None):
                 st.stop()
             count = st.slider("Paired test images to inspect", 2, maximum,
                               min(24, maximum))
-            positions = np.linspace(0, dataset.count("test") - 1, count, dtype=int)
-            records = [dataset.item("test", int(i)) for i in positions]
-            items = [(image_id, preprocess(image, spec)) for image_id, image, _ in records]
-            images = {image_id: image for image_id, image, _ in records}
-            labels_by_id = {image_id: label for image_id, _image, label in records}
+            ds_path = dataset.entry.get("path")
+            ds_mtime = ds_path.stat().st_mtime_ns if ds_path and Path(ds_path).exists() else 0
+            sample_cache_key = (identity, int(count), ds_mtime)
+            cached_sample = st.session_state.get("wb_discovery_sample")
+            if cached_sample is not None and cached_sample[0] == sample_cache_key:
+                items, images, labels_by_id = cached_sample[1]
+            else:
+                try:
+                    positions = np.linspace(0, dataset.count("test") - 1, count, dtype=int)
+                    records = [dataset.item("test", int(i)) for i in positions]
+                    items = [(image_id, preprocess(image, spec)) for image_id, image, _ in records]
+                    images = {image_id: image for image_id, image, _ in records}
+                    labels_by_id = {image_id: label for image_id, _image, label in records}
+                except Exception as exc:
+                    st.error(f"Could not read paired test images: {exc}")
+                    st.stop()
+                st.session_state.wb_discovery_sample = (
+                    sample_cache_key, (items, images, labels_by_id)
+                )
         else:
             files = st.file_uploader("Upload an image set", type=("png", "jpg", "jpeg"),
                 accept_multiple_files=True, key="wb_feature_files")
@@ -474,7 +479,7 @@ def render(spec_path, dataset=None):
             bar = st.progress(0)
             with st.spinner("Running real inference…"):
                 bank = extract_bank(model, spec, layer_name, items,
-                    cache_dir="workbench_cache/features",
+                    cache_dir=workspace_path("workbench_cache/features"),
                     progress=lambda done, total: bar.progress(done / total))
             bar.empty()
             st.session_state.wb_bank = (key, bank)
@@ -549,12 +554,17 @@ def render(spec_path, dataset=None):
             clusters = (2 if len(items) == 2 else
                         st.slider("Representation clusters", 2, min(8, len(items)), min(3, len(items))))
             labels = cluster_features(bank, clusters)
-            coordinates = PCA(n_components=2).fit_transform(bank["mean"])
-            scatter = pd.DataFrame({"PC1": coordinates[:, 0], "PC2": coordinates[:, 1],
-                                    "cluster": labels.astype(str), "image_id": bank["ids"]})
-            st.scatter_chart(scatter, x="PC1", y="PC2", color="cluster")
+            coordinates = pca_projection(bank, n_components=2)
+            if coordinates is not None:
+                scatter = pd.DataFrame({"PC1": coordinates[:, 0], "PC2": coordinates[:, 1],
+                                        "cluster": labels.astype(str), "image_id": bank["ids"]})
+                st.scatter_chart(scatter, x="PC1", y="PC2", color="cluster")
+            else:
+                scatter = pd.DataFrame({"cluster": labels.astype(str), "image_id": bank["ids"]})
+                st.info("2D PCA scatter requires at least 2 images and 2 channels in the selected layer.")
             st.download_button("Feature and cluster CSV", scatter.to_csv(index=False), "features.csv")
             st.download_button("Feature config JSON", json.dumps(_config(spec,
+                dataset_id=dataset.entry["id"] if dataset is not None else None,
                 layer=layer_name, image_ids=bank["ids"].tolist(), channel=channel,
                 ranking_statistic=statistic, clusters=clusters, cluster_seed=42), indent=2),
                 "feature_config.json")
@@ -618,6 +628,7 @@ def render(spec_path, dataset=None):
         if "wb_patch" in st.session_state and st.session_state.wb_patch[0] == patch_key:
             result = st.session_state.wb_patch[1]
             patch_config = _config(spec,
+                dataset_id=dataset.entry["id"] if dataset is not None else None,
                 layer=result["layer"], channels=result["channels"], region=result["region"],
                 recipient=recipient_id, donor=donor_id, target_class=target)
             st.caption(
@@ -676,7 +687,7 @@ def render(spec_path, dataset=None):
             st.download_button("Channel sensitivity CSV",
                 st.session_state.wb_channel_scan[1].to_csv(index=False),
                 "channel_sensitivity.csv")
-        st.caption("The same-image control must reproduce the recipient. A patch effect is checkpoint sensitivity, not proof of a biological mechanism.")
+        st.caption("The same-image control must reproduce the recipient. Single-image scans (n=1) report descriptive checkpoint sensitivity without inferential p-values or FDR correction; neither proves a biological mechanism.")
 
     elif page == "Concept Explorer":
         st.subheader("Concept Explorer")
@@ -697,7 +708,7 @@ def render(spec_path, dataset=None):
                 result = fit_concept(model, spec, layer_name,
                     groups["fit_positive"], groups["fit_negative"],
                     groups["eval_positive"], groups["eval_negative"],
-                    regularization, cache_dir="workbench_cache/features")
+                    regularization, cache_dir=workspace_path("workbench_cache/features"))
                 st.session_state.wb_concept = (concept_key, result)
             except Exception as exc:
                 st.error(str(exc))
@@ -706,6 +717,15 @@ def render(spec_path, dataset=None):
             a, b = st.columns(2)
             a.metric("Held-out concept accuracy", f"{result['evaluation_accuracy']:.3f}")
             b.metric("Held-out concept ROC-AUC", f"{result['evaluation_roc_auc']:.3f}")
+            if result.get("null_eval_accuracy_mean") is not None:
+                null_auc = (f" · Null ROC-AUC: {result['null_eval_auc_mean']:.3f}"
+                            if result.get("null_eval_auc_mean") is not None else "")
+                st.caption(
+                    f"Shuffled-label null control ({result['null_permutations']} permutations): "
+                    f"accuracy {result['null_eval_accuracy_mean']:.3f} ± {result['null_eval_accuracy_std']:.3f} "
+                    f"(above null: {result['decodability_above_null']:+.3f}){null_auc}. "
+                    "Linear decodability is distinct from intervention sensitivity and does not establish a clinical concept."
+                )
             evaluation = pd.DataFrame({"image_id": result["evaluation_ids"],
                 "concept_label": result["evaluation_labels"],
                 "concept_probability": result["evaluation_probabilities"]})
@@ -716,6 +736,7 @@ def render(spec_path, dataset=None):
                 "direction": result["direction"]}).to_csv(index=False),
                 "concept_direction.csv")
             st.download_button("Concept fit config JSON", json.dumps(_config(spec,
+                dataset_id=dataset.entry["id"] if dataset is not None else None,
                 layer=layer_name, fit_ids=[i for group in ("fit_positive", "fit_negative")
                     for i, _ in groups[group]], eval_ids=result["evaluation_ids"].tolist(),
                 regularization_C=regularization), indent=2), "concept_fit_config.json")
@@ -751,6 +772,7 @@ def render(spec_path, dataset=None):
                                    "concept_intervention.png")
                 plt.close(fig)
                 st.download_button("Concept config JSON", json.dumps(_config(spec,
+                    dataset_id=dataset.entry["id"] if dataset is not None else None,
                     layer=layer_name, fit_ids=[i for group in ("fit_positive", "fit_negative")
                         for i, _ in groups[group]], eval_ids=result["evaluation_ids"].tolist(),
                     target_image=image_id, target_class=target,
@@ -789,11 +811,12 @@ def render(spec_path, dataset=None):
             st.download_button("Interaction CSV", table.to_csv(index=False), "interactions.csv")
             st.download_button("Interaction network PNG", network_png(table), "interaction_network.png")
             st.download_button("Interaction config JSON", json.dumps(_config(spec,
+                dataset_id=dataset.entry["id"] if dataset is not None else None,
                 layer=layer_name, channels=channels, method=method,
                 target_class=target, image_id=image_id,
                 training_reference_ids=reference_ids), indent=2),
                 "interaction_config.json")
-        st.caption("Nonadditivity is pair effect minus both individual effects. This small graph does not identify a complete neural circuit.")
+        st.caption("Nonadditivity is pair effect minus both individual effects. Single-image interaction checks (n=1) are descriptive without inferential p-values, and this small graph does not identify a complete neural circuit.")
         with st.expander("Manual channel ablation"):
             manual = st.multiselect("Channels to replace", range(shapes[layer_name][1]),
                                     key="wb_manual_channels")
@@ -802,20 +825,13 @@ def render(spec_path, dataset=None):
                     st.error("Supply training reference images for mean replacement.")
                 else:
                     try:
-                        with torch.inference_mode():
-                            baseline = predict_image(model, image, spec)
-                            def replace(output):
-                                if method == "zero":
-                                    output[:, manual] = 0
-                                else:
-                                    values = torch.as_tensor(np.asarray(training_mean)[manual],
-                                        device=output.device, dtype=output.dtype)
-                                    output[:, manual] = values[None, :, None, None]
-                            with edit_map(get_layer(model, layer_name), replace, model=model):
-                                changed = probabilities(logits(model,
-                                    image[None].to(device_of(model))), spec)[0].cpu().numpy()
+                        outcome = manual_channel_ablation(
+                            model, spec, image, layer_name, manual,
+                            method=method, training_mean=training_mean,
+                        )
                         st.session_state.wb_manual = ((identity, layer_name, image_id,
-                            tuple(manual), method, target_index), baseline, changed)
+                            tuple(manual), method, target_index),
+                            outcome["baseline"], outcome["intervened"])
                     except Exception as exc:
                         st.error(f"Manual ablation failed: {exc}")
             manual_key = (identity, layer_name, image_id, tuple(manual), method, target_index)
@@ -868,7 +884,9 @@ def render(spec_path, dataset=None):
                 with st.spinner("Running real interventions on paired test images…"):
                     summary, raw = run_studio(model, batches, stage, ranking,
                         checkpoint["threshold"], mean, budgets, repeats, seed, methods)
-                configuration = _config(spec, dataset=dataset.entry["name"],
+                configuration = _config(spec,
+                    dataset_id=dataset.entry["id"] if dataset is not None else None,
+                    dataset=dataset.entry["name"],
                     split="test", official_ids=test_set.indices[indices].tolist(),
                     layer=stage, budgets=budgets, repeats=repeats, seed=seed,
                     methods=methods, threshold=checkpoint["threshold"])

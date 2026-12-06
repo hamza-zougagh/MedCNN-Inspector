@@ -25,19 +25,21 @@ jobs:
           test ! -d workspace_registry
           test ! -d cache
           test ! -d src
-      - name: Install pinned CPU dependencies and standalone package
+      - name: Build wheel and install pinned CPU dependencies
         run: |
           python -m pip install --upgrade pip
           python -m pip install torch==2.15.0 torchvision==0.29.2 --index-url https://download.pytorch.org/whl/cpu
           python -m pip install -r requirements.lock.txt
-          python -m pip install --no-deps .
+          python -m pip wheel --no-deps --no-build-isolation -w "$RUNNER_TEMP/wheel" .
+          python -m pip install --no-deps "$RUNNER_TEMP/wheel"/medcnn_inspector-*.whl
           python -m pip check
-      - name: Verify installed package outside checkout
+      - name: Verify installed package and CLI outside checkout
         run: |
           cd "$(mktemp -d)"
-          python -c "import medcnn; from medcnn.catalog import list_models; print(medcnn.__file__); print(len(list_models()))"
+          python -c "import medcnn; from medcnn.catalog import list_models; print(medcnn.__version__, medcnn.__file__); print(len(list_models()))"
+          medcnn-run --help > /dev/null
       - name: Run standalone tests without checkpoints or datasets
-        run: python -m pytest medcnn/tests -q -p no:unraisableexception
+        run: python -m pytest -q -p no:unraisableexception
       - name: Launch Streamlit and check health endpoint
         shell: bash
         run: |

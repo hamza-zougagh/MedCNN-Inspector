@@ -13,6 +13,7 @@ from .catalog import (DatasetHandle, catalog_root, forget_registration,
                       register_model, validate_pair)
 from .general_experiments import (list_saved_experiments, load_saved_experiment,
                                   sort_per_image_rows)
+from .ui.comparator import render_saved_comparator
 from .workbench import (FACTORIES, load_local_factories, load_model,
                         local_factory_errors, read_spec)
 from .workbench_ui import render as render_analysis
@@ -201,6 +202,15 @@ def _saved_experiments(root):
     if not healthy:
         st.info("No saved dataset experiments found in workspace_registry/experiments/.")
         return
+    saved_mode = st.radio(
+        "Saved experiments view",
+        ("Inspect single run", "Compare saved runs"),
+        horizontal=True,
+        key="saved_experiments_mode",
+    )
+    if saved_mode == "Compare saved runs":
+        render_saved_comparator(healthy)
+        return
     selected = st.selectbox(
         "Saved experiment run",
         healthy,
@@ -240,6 +250,34 @@ def _saved_experiments(root):
         st.dataframe(loaded["channel_stability"], hide_index=True, width="stretch")
         st.write("**Top-k channels per training draw**")
         st.dataframe(loaded["ranking_draws"], hide_index=True, width="stretch")
+    elif kind == "interaction":
+        if "strongest_logit_pair" in summary:
+            st.metric(
+                f"Strongest logit nonadditivity ({summary['strongest_logit_pair']})",
+                f"{summary.get('mean_logit_effect', 0.0):+.4f}",
+            )
+        summary_flat = {k: v for k, v in summary.items() if k != "top_pairs"}
+        st.dataframe(pd.DataFrame([summary_flat]), hide_index=True, width="stretch")
+        st.image(loaded["comparison_png"],
+                 caption=f"Stored paired nonadditivity plot ({loaded['run_dir']})")
+        if "pair_summary" in loaded:
+            st.write("**Pair-level nonadditivity summary (with BH-FDR across tested pairs)**")
+            st.dataframe(loaded["pair_summary"], hide_index=True, width="stretch")
+            st.download_button(
+                "Pair summary CSV",
+                loaded["pair_summary"].to_csv(index=False),
+                "pair_summary.csv",
+            )
+        sort_by_abs = st.checkbox(
+            "Sort per-image rows by |nonadditivity| (retaining sign)",
+            value=True,
+            key="saved_experiment_sort_abs",
+        )
+        rows = sort_per_image_rows(
+            loaded["per_image"],
+            "abs_effect_desc" if sort_by_abs else "original",
+        )
+        st.dataframe(rows, hide_index=True, width="stretch")
     else:
         if "mean_effect" in summary:
             st.metric("Mean target probability change", f"{summary['mean_effect']:+.4f}")

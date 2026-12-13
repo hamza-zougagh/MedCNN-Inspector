@@ -80,6 +80,14 @@ def test_paired_sign_flip_pvalue_and_cohens_dz():
     assert paired_cohens_dz([1.0]) is None
     assert paired_cohens_dz([2.0, 2.0, 2.0]) is None
 
+    # Float32 rounding-noise guard (~2e-6 skewed residuals must not look significant)
+    fp32_noise = np.array([-1.9e-6, -1.2e-6, -0.8e-6, -0.5e-6, -1.5e-6, 0.2e-6, -1.1e-6, -0.9e-6])
+    assert paired_sign_flip_pvalue(fp32_noise) == 1.0
+    assert paired_cohens_dz(fp32_noise) is None
+    # Explicit zero_tol=0.0 restores strict zero behavior when requested
+    assert paired_sign_flip_pvalue(fp32_noise, zero_tol=0.0) < 0.05
+    assert paired_cohens_dz(fp32_noise, zero_tol=0.0) is not None
+
 
 def test_cluster_bootstrap_and_group_id_summarize(tmp_path):
     # Direct cluster_bootstrap_ci

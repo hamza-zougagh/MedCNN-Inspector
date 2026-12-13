@@ -21,7 +21,7 @@ import pandas as pd
 from PIL import Image
 import torch
 
-from .concepts import concept_intervention, fit_concept
+from .concepts import DEFAULT_C_GRID, concept_intervention, fit_concept
 from .feature_discovery import extract_bank
 from .patching import patch_activations
 from .provenance import build_provenance, compare_provenance, config_fingerprint
@@ -125,6 +125,233 @@ def summarize(raw, seed=42, bootstrap_draws=500):
             "logit_control_p_value": paired_sign_flip_pvalue(unit_logit_contrasts, seed=seed + 5),
         })
     return report
+
+
+def _summarize_unit_series(values, seed, bootstrap_draws):
+    arr = np.asarray(values, dtype=float)
+    low, high = bootstrap_ci(arr, seed, bootstrap_draws)
+    return {
+        "mean": float(arr.mean()),
+        "ci_low": low,
+        "ci_high": high,
+        "cohens_dz": paired_cohens_dz(arr),
+        "p_value": paired_sign_flip_pvalue(arr, seed=seed + 1),
+    }
+
+
+def summarize_interactions(raw, seed=42, bootstrap_draws=500, baseline_mode=None):
+    """Aggregate paired dataset interaction rows into pair-level and run-level summaries.
+
+    Aggregates repeated trials per ``(pair, image_id)`` before resampling. When
+    non-empty ``group_id`` values span multiple images (``2 <= n_groups < n_images``),
+    bootstrap intervals and sign-flip tests operate at the ``group_id`` cluster level.
+    Applies Benjamini-Hochberg FDR across all tested pairs in the run.
+    """
+    required = {
+        "image_id", "trial", "channel_a", "channel_b", "pair_label",
+        "single_a_effect", "single_b_effect", "joint_effect",
+        "nonadditivity", "random_nonadditivity",
+        "paired_nonadditivity_control_difference",
+        "abs_nonadditivity", "paired_abs_nonadditivity_control_difference",
+        "logit_nonadditivity", "random_logit_nonadditivity",
+        "paired_logit_nonadditivity_control_difference",
+    }
+    if raw.empty or not required <= set(raw.columns):
+        raise ValueError("Interaction experiment rows are incomplete")
+
+    agg_cols = [
+        "single_a_effect", "single_b_effect", "joint_effect",
+        "nonadditivity", "random_nonadditivity",
+        "paired_nonadditivity_control_difference",
+        "abs_nonadditivity", "paired_abs_nonadditivity_control_difference",
+        "logit_nonadditivity", "random_logit_nonadditivity",
+        "paired_logit_nonadditivity_control_difference",
+    ]
+    pair_keys = (
+        raw[["channel_a", "channel_b", "pair_label"]]
+        .drop_duplicates()
+        .sort_values(["channel_a", "channel_b"], kind="stable")
+        .itertuples(index=False, name=None)
+    )
+    pair_rows = []
+    bootstrap_unit_overall = "image_id"
+    n_units_overall = 0
+    unique_images_overall = int(raw["image_id"].nunique())
+    n_trials = int(raw["trial"].nunique())
+
+    for idx, (c_a, c_b, pair_label) in enumerate(pair_keys):
+        sub = raw[(raw["channel_a"] == c_a) & (raw["channel_b"] == c_b)]
+        per_image = sub.groupby("image_id", sort=True)[agg_cols].mean()
+
+        use_clusters = False
+        img_groups = None
+        if "group_id" in sub.columns:
+            img_groups = (
+                sub.groupby("image_id", sort=True)["group_id"]
+                .first().fillna("").astype(str).str.strip()
+            )
+            if img_groups.ne("").all():
+                n_groups = int(img_groups.nunique())
+                if 2 <= n_groups < len(per_image):
+                    use_clusters = True
+
+        if use_clusters:
+            bootstrap_unit = "group_id"
+            per_unit = per_image.assign(_group=img_groups).groupby("_group", sort=True)[agg_cols].mean()
+        else:
+            bootstrap_unit = "image_id"
+            per_unit = per_image
+
+        bootstrap_unit_overall = bootstrap_unit
+        n_units_overall = int(len(per_unit))
+
+        base_seed = int(seed) + idx * 10
+        prob_na = _summarize_unit_series(per_unit["nonadditivity"], base_seed, bootstrap_draws)
+        prob_ctrl = _summarize_unit_series(
+            per_unit["paired_nonadditivity_control_difference"], base_seed + 2, bootstrap_draws
+        )
+        abs_ctrl = _summarize_unit_series(
+            per_unit["paired_abs_nonadditivity_control_difference"], base_seed + 4, bootstrap_draws
+        )
+        logit_na = _summarize_unit_series(
+            per_unit["logit_nonadditivity"], base_seed + 6, bootstrap_draws
+        )
+        logit_ctrl = _summarize_unit_series(
+            per_unit["paired_logit_nonadditivity_control_difference"], base_seed + 8, bootstrap_draws
+        )
+
+        pair_rows.append({
+            "channel_a": int(c_a),
+            "channel_b": int(c_b),
+            "pair_label": str(pair_label),
+            "mean_single_a_effect": float(per_unit["single_a_effect"].mean()),
+            "mean_single_b_effect": float(per_unit["single_b_effect"].mean()),
+            "mean_joint_effect": float(per_unit["joint_effect"].mean()),
+            "mean_nonadditivity": prob_na["mean"],
+            "nonadditivity_ci_low": prob_na["ci_low"],
+            "nonadditivity_ci_high": prob_na["ci_high"],
+            "nonadditivity_cohens_dz": prob_na["cohens_dz"],
+            "nonadditivity_p_value": prob_na["p_value"],
+            "mean_random_nonadditivity": float(per_unit["random_nonadditivity"].mean()),
+            "mean_paired_control_difference": prob_ctrl["mean"],
+            "paired_control_ci_low": prob_ctrl["ci_low"],
+            "paired_control_ci_high": prob_ctrl["ci_high"],
+            "paired_control_p_value": prob_ctrl["p_value"],
+            "mean_abs_nonadditivity": float(per_unit["abs_nonadditivity"].mean()),
+            "mean_paired_abs_control_difference": abs_ctrl["mean"],
+            "paired_abs_control_p_value": abs_ctrl["p_value"],
+            "mean_logit_nonadditivity": logit_na["mean"],
+            "logit_nonadditivity_ci_low": logit_na["ci_low"],
+            "logit_nonadditivity_ci_high": logit_na["ci_high"],
+            "logit_nonadditivity_cohens_dz": logit_na["cohens_dz"],
+            "logit_nonadditivity_p_value": logit_na["p_value"],
+            "mean_random_logit_nonadditivity": float(per_unit["random_logit_nonadditivity"].mean()),
+            "mean_paired_logit_control_difference": logit_ctrl["mean"],
+            "paired_logit_control_ci_low": logit_ctrl["ci_low"],
+            "paired_logit_control_ci_high": logit_ctrl["ci_high"],
+            "paired_logit_control_p_value": logit_ctrl["p_value"],
+            "unique_test_images": int(len(per_image)),
+            "bootstrap_unit": bootstrap_unit,
+            "n_units": int(len(per_unit)),
+        })
+
+    pair_df = pd.DataFrame(pair_rows)
+    for p_col, q_col in (
+        ("nonadditivity_p_value", "fdr_q_value"),
+        ("paired_control_p_value", "paired_control_fdr_q_value"),
+        ("logit_nonadditivity_p_value", "logit_fdr_q_value"),
+        ("paired_logit_control_p_value", "paired_logit_control_fdr_q_value"),
+    ):
+        q_vals = benjamini_hochberg(pair_df[p_col].tolist())
+        pair_df[q_col] = [None if np.isnan(q) else float(q) for q in q_vals]
+
+    order = sorted(
+        range(len(pair_df)),
+        key=lambda i: (
+            -abs(float(pair_df.iloc[i]["mean_logit_nonadditivity"])),
+            int(pair_df.iloc[i]["channel_a"]),
+            int(pair_df.iloc[i]["channel_b"]),
+        ),
+    )
+    pair_df = pair_df.iloc[order].reset_index(drop=True)
+
+    strongest_logit_row = pair_df.iloc[0]
+    strongest_prob_idx = int(
+        np.argmax(np.abs(pair_df["mean_nonadditivity"].to_numpy(dtype=float)))
+    )
+    strongest_prob_row = pair_df.iloc[strongest_prob_idx]
+
+    def _json_val(v):
+        if v is None or (isinstance(v, (float, np.floating)) and np.isnan(v)):
+            return None
+        if isinstance(v, (np.integer,)):
+            return int(v)
+        if isinstance(v, (np.floating,)):
+            return float(v)
+        return v
+
+    top_pairs = [
+        {
+            "pair_label": str(r["pair_label"]),
+            "channel_a": int(r["channel_a"]),
+            "channel_b": int(r["channel_b"]),
+            "mean_nonadditivity": float(r["mean_nonadditivity"]),
+            "nonadditivity_ci_low": float(r["nonadditivity_ci_low"]),
+            "nonadditivity_ci_high": float(r["nonadditivity_ci_high"]),
+            "mean_paired_control_difference": float(r["mean_paired_control_difference"]),
+            "fdr_q_value": _json_val(r["fdr_q_value"]),
+            "mean_logit_nonadditivity": float(r["mean_logit_nonadditivity"]),
+            "logit_nonadditivity_ci_low": float(r["logit_nonadditivity_ci_low"]),
+            "logit_nonadditivity_ci_high": float(r["logit_nonadditivity_ci_high"]),
+            "mean_paired_logit_control_difference": float(r["mean_paired_logit_control_difference"]),
+            "logit_fdr_q_value": _json_val(r["logit_fdr_q_value"]),
+        }
+        for _, r in pair_df.head(10).iterrows()
+    ]
+
+    n_prob_sig = int(
+        sum(1 for v in pair_df["fdr_q_value"] if v is not None and not np.isnan(v) and v < 0.05)
+    )
+    n_logit_sig = int(
+        sum(1 for v in pair_df["logit_fdr_q_value"] if v is not None and not np.isnan(v) and v < 0.05)
+    )
+
+    run_summary = {
+        "kind": "interaction",
+        "n_pairs_tested": int(len(pair_df)),
+        "bootstrap_unit": bootstrap_unit_overall,
+        "n_units": n_units_overall,
+        "unique_test_images": unique_images_overall,
+        "trials": n_trials,
+        "repeats": n_trials,
+        "baseline_mode": baseline_mode,
+        "n_pairs_prob_fdr_lt_05": n_prob_sig,
+        "n_pairs_logit_fdr_lt_05": n_logit_sig,
+        "strongest_logit_pair": str(strongest_logit_row["pair_label"]),
+        "strongest_prob_pair": str(strongest_prob_row["pair_label"]),
+        "mean_effect": float(strongest_logit_row["mean_nonadditivity"]),
+        "effect_ci_low": float(strongest_logit_row["nonadditivity_ci_low"]),
+        "effect_ci_high": float(strongest_logit_row["nonadditivity_ci_high"]),
+        "mean_paired_control_difference": float(strongest_logit_row["mean_paired_control_difference"]),
+        "control_difference_ci_low": float(strongest_logit_row["paired_control_ci_low"]),
+        "control_difference_ci_high": float(strongest_logit_row["paired_control_ci_high"]),
+        "effect_cohens_dz": _json_val(strongest_logit_row["logit_nonadditivity_cohens_dz"]),
+        "paired_control_cohens_dz": _json_val(strongest_logit_row["nonadditivity_cohens_dz"]),
+        "paired_control_p_value": _json_val(strongest_logit_row["paired_control_p_value"]),
+        "mean_logit_effect": float(strongest_logit_row["mean_logit_nonadditivity"]),
+        "logit_effect_ci_low": float(strongest_logit_row["logit_nonadditivity_ci_low"]),
+        "logit_effect_ci_high": float(strongest_logit_row["logit_nonadditivity_ci_high"]),
+        "mean_paired_logit_control_difference": float(strongest_logit_row["mean_paired_logit_control_difference"]),
+        "logit_control_difference_ci_low": float(strongest_logit_row["paired_logit_control_ci_low"]),
+        "logit_control_difference_ci_high": float(strongest_logit_row["paired_logit_control_ci_high"]),
+        "logit_control_p_value": _json_val(strongest_logit_row["paired_logit_control_p_value"]),
+        "evidence_label": (
+            "exploratory paired nonadditivity (logit FDR < 0.05)"
+            if n_logit_sig > 0 else "exploratory"
+        ),
+        "top_pairs": top_pairs,
+    }
+    return pair_df, run_summary
 
 
 def _digest(image):
@@ -356,15 +583,86 @@ def _concept_shift_batch(model, spec, batch_tensors, layer, vector, scale, targe
     )
 
 
+@torch.inference_mode()
+def _ablate_positions_batched(model, spec, tensors, layer, channels, method,
+                              target_class, train_mean=None, resample_maps=None,
+                              batch_size=16):
+    probs_out, logits_out = [], []
+    for start in range(0, len(tensors), batch_size):
+        chunk_tensors = tensors[start:start + batch_size]
+        chunk_res = (
+            resample_maps[start:start + batch_size]
+            if resample_maps is not None else None
+        )
+        p, lg = _ablate_batch(
+            model, spec, chunk_tensors, layer, channels, method,
+            target_class, train_mean=train_mean, resample_maps=chunk_res,
+        )
+        probs_out.extend(p)
+        logits_out.extend(lg)
+    return probs_out, logits_out
+
+
+def _resolve_interaction_pairs(width, channels=None, pairs=None, channel_count=None,
+                               train_values=None, positive_count=None):
+    if width < 2:
+        raise ValueError("Interaction experiments require a layer with at least 2 channels")
+    if pairs is not None:
+        resolved = []
+        seen = set()
+        for entry in pairs:
+            if not isinstance(entry, (list, tuple)) or len(entry) != 2:
+                raise ValueError("Each entry in pairs must be a 2-element (channel_a, channel_b) pair")
+            a, b = int(entry[0]), int(entry[1])
+            if a == b or not (0 <= a < width and 0 <= b < width):
+                raise ValueError(f"Invalid channel pair ({a}, {b}) for layer width {width}")
+            norm = (min(a, b), max(a, b))
+            if norm not in seen:
+                seen.add(norm)
+                resolved.append(norm)
+        if not 1 <= len(resolved) <= 28:
+            raise ValueError("Provide between 1 and 28 distinct channel pairs")
+        selected = sorted({c for pair in resolved for c in pair})
+        return selected, resolved
+
+    if channels is not None:
+        selected = sorted(set(int(c) for c in channels))
+        if not 2 <= len(selected) <= 8 or selected[0] < 0 or selected[-1] >= width:
+            raise ValueError(f"Choose 2–8 valid channels within layer width {width}")
+        resolved = [
+            (selected[i], selected[j])
+            for i in range(len(selected))
+            for j in range(i + 1, len(selected))
+        ]
+        return selected, resolved
+
+    k = min(4, width) if channel_count is None else int(channel_count)
+    if not 2 <= k <= min(8, width):
+        raise ValueError(f"Interaction channel_count must be between 2 and {min(8, width)}")
+    if train_values is None or positive_count is None:
+        raise ValueError("Training-split activations are required for automatic channel selection")
+    ranked, _ = _rank_ablation_channels(train_values, positive_count, k)
+    selected = sorted(int(c) for c in ranked)
+    resolved = [
+        (selected[i], selected[j])
+        for i in range(len(selected))
+        for j in range(i + 1, len(selected))
+    ]
+    return selected, resolved
+
+
 def run_experiment(model, spec, dataset, layer_name, target_class,
                    kind="ablation", sample_size=8, repeats=2, seed=42,
-                   reference_size=32, channel_count=1, channels=None,
+                   reference_size=32, channel_count=None, channels=None,
                    method="zero", alpha=.5, bootstrap_draws=500,
                    cache_dir="workbench_cache/features", progress=None,
-                   batch_size=16):
+                   batch_size=16, pairs=None, tune_c=False,
+                   c_grid=DEFAULT_C_GRID, stability_resamples=10):
     """Return image rows, reliability summary, and a reproducible configuration."""
-    if kind not in ("ablation", "patching", "concept"):
-        raise ValueError("Choose ablation, patching, or concept")
+    if kind not in ("ablation", "patching", "concept", "interaction"):
+        raise ValueError("Choose ablation, patching, concept, or interaction")
+    if channel_count is None:
+        channel_count = 4 if kind == "interaction" else 1
     if not 0 <= target_class < len(spec.class_names) or repeats < 1 or repeats > 20:
         raise ValueError("Invalid target class or trial count")
     if not 2 <= sample_size <= dataset.count("test") or not 4 <= reference_size <= 256:
@@ -382,6 +680,7 @@ def run_experiment(model, spec, dataset, layer_name, target_class,
     unique_test = sorted(set(position for trial in test_positions for position in trial))
     test_items, test_digests = _load_items(dataset, spec, "test", unique_test)
     probe_map = assert_single_call_layer(model, layer, test_items[0][1][None])
+    width = int(probe_map.shape[1])
     lookup = dict(zip(unique_test, test_items))
     group_lookup = {
         pos: (dataset.group_id("test", int(pos)) if hasattr(dataset, "group_id") else "")
@@ -393,8 +692,16 @@ def run_experiment(model, spec, dataset, layer_name, target_class,
     resample_maps = None
     direction = train_mean = None
     selected = []
+    resolved_pairs = None
     probe_metrics = None
-    if kind in ("ablation", "concept"):
+    needs_train_ref = (
+        kind in ("ablation", "concept")
+        or (kind == "interaction" and (
+            method in ("training_mean", "resample")
+            or (channels is None and pairs is None)
+        ))
+    )
+    if needs_train_ref:
         positive, negative = _choose_balanced(dataset, "train", target,
                                                reference_size, seed + 17, 2)
         reference, train_digests = _load_items(dataset, spec, "train", positive + negative)
@@ -413,6 +720,22 @@ def run_experiment(model, spec, dataset, layer_name, target_class,
                 resample_maps = _capture_maps_batched(
                     model, layer, [row[1] for row in reference], batch_size=batch_size
                 )
+        elif kind == "interaction":
+            train_values = None
+            if method == "training_mean" or (channels is None and pairs is None):
+                bank = extract_bank(model, spec, layer_name,
+                    [(row[0], row[1]) for row in reference], cache_dir=cache_dir)
+                train_values = bank["mean"]
+                width = int(train_values.shape[1])
+                train_mean = train_values.mean(axis=0)
+            selected, resolved_pairs = _resolve_interaction_pairs(
+                width, channels=channels, pairs=pairs, channel_count=channel_count,
+                train_values=train_values, positive_count=len(positive),
+            )
+            if method == "resample":
+                resample_maps = _capture_maps_batched(
+                    model, layer, [row[1] for row in reference], batch_size=batch_size
+                )
         else:
             val_positive, val_negative = _choose_balanced(
                 dataset, "val", target, min(reference_size, 16), seed + 19, 1)
@@ -421,21 +744,62 @@ def run_experiment(model, spec, dataset, layer_name, target_class,
             named_digests["val"] = val_digests
             probe_ids = [row[0] for row in validation]
             _check_disjoint(named_digests)
-            fitted = fit_concept(model, spec, layer_name,
-                [(row[0], row[1]) for row in reference[:len(positive)]],
-                [(row[0], row[1]) for row in reference[len(positive):]],
-                [(row[0], row[1]) for row in validation[:len(val_positive)]],
-                [(row[0], row[1]) for row in validation[len(val_positive):]],
-                cache_dir=cache_dir, seed=seed + 23)
+            train_pos = [(row[0], row[1]) for row in reference[:len(positive)]]
+            train_neg = [(row[0], row[1]) for row in reference[len(positive):]]
+            val_pos = [(row[0], row[1]) for row in validation[:len(val_positive)]]
+            val_neg = [(row[0], row[1]) for row in validation[len(val_positive):]]
+            selected_c = 1.0
+            c_val_scores = None
+            if tune_c:
+                grid = sorted(set(float(c) for c in c_grid))
+                if not grid or any(c <= 0 or not np.isfinite(c) for c in grid):
+                    raise ValueError("c_grid must contain positive finite floats")
+                c_val_scores = {}
+                best_key = None
+                for c_val in grid:
+                    cand = fit_concept(
+                        model, spec, layer_name,
+                        train_pos, train_neg, val_pos, val_neg,
+                        regularization=c_val, cache_dir=cache_dir,
+                        null_permutations=0, seed=seed + 23,
+                        stability_resamples=0, tune_c=False,
+                    )
+                    auc = float(cand["evaluation_roc_auc"])
+                    acc = float(cand["evaluation_accuracy"])
+                    c_val_scores[str(c_val)] = auc
+                    cand_key = (round(auc, 12), round(acc, 12), -c_val)
+                    if best_key is None or cand_key > best_key:
+                        best_key = cand_key
+                        selected_c = c_val
+            fitted = fit_concept(
+                model, spec, layer_name,
+                train_pos, train_neg, val_pos, val_neg,
+                regularization=selected_c, cache_dir=cache_dir,
+                seed=seed + 23, stability_resamples=int(stability_resamples),
+                tune_c=False,
+            )
             direction = fitted["direction"]
             probe_metrics = {
                 "validation_accuracy": fitted["evaluation_accuracy"],
                 "validation_roc_auc": fitted["evaluation_roc_auc"],
                 "null_validation_accuracy_mean": fitted["null_eval_accuracy_mean"],
                 "null_validation_auc_mean": fitted["null_eval_auc_mean"],
+                "selected_c": float(selected_c),
+                "c_tuned": bool(tune_c),
+                "stability_available": bool(fitted["stability_available"]),
+                "stability_resamples": int(fitted["stability_resamples"]),
+                "direction_stability_mean_cosine": fitted["direction_stability_mean_cosine"],
+                "direction_stability_std_cosine": fitted["direction_stability_std_cosine"],
+                "direction_stability_min_cosine": fitted["direction_stability_min_cosine"],
+                "direction_cosine_to_full_mean": fitted["direction_cosine_to_full_mean"],
             }
+            if c_val_scores is not None:
+                probe_metrics["c_validation_scores"] = c_val_scores
+    elif kind == "interaction":
+        selected, resolved_pairs = _resolve_interaction_pairs(
+            width, channels=channels, pairs=pairs, channel_count=channel_count,
+        )
     if kind == "patching":
-        width = int(probe_map.shape[1])
         selected = list(range(width)) if channels is None else sorted(set(map(int, channels)))
         if not selected or selected[0] < 0 or selected[-1] >= width or len(selected) > 16:
             raise ValueError("Choose 1–16 valid patch channels")
@@ -447,6 +811,140 @@ def run_experiment(model, spec, dataset, layer_name, target_class,
         model, spec, unique_tensors, target_class, batch_size=batch_size
     )
     baseline_cache = dict(zip(unique_test, zip(base_probs, base_logits)))
+
+    if kind == "interaction":
+        rows = []
+        total = repeats * len(resolved_pairs) * sample_size
+        done = 0
+        for trial, positions in enumerate(test_positions):
+            trial_tensors = [lookup[pos][1] for pos in positions]
+            trial_donor_ids = [""] * len(positions)
+            trial_res_maps = None
+            if method == "resample":
+                resample_rng = np.random.default_rng(seed + 3000 + trial)
+                ref_indices = [int(resample_rng.integers(0, len(reference))) for _ in positions]
+                trial_donor_ids = [reference[idx][0] for idx in ref_indices]
+                trial_res_maps = [resample_maps[idx] for idx in ref_indices]
+
+            random_pairs = []
+            for pair_idx, _pair in enumerate(resolved_pairs):
+                pair_rng = np.random.default_rng(seed + 4000 + trial * 1000 + pair_idx)
+                ra, rb = sorted(pair_rng.choice(width, 2, replace=False).astype(int).tolist())
+                random_pairs.append((ra, rb))
+
+            needed_singles = sorted(
+                {c for pair in resolved_pairs for c in pair}
+                | {c for pair in random_pairs for c in pair}
+            )
+            single_cache = {}
+            for ch in needed_singles:
+                single_cache[ch] = _ablate_positions_batched(
+                    model, spec, trial_tensors, layer, [ch], method, target_class,
+                    train_mean=train_mean, resample_maps=trial_res_maps, batch_size=batch_size,
+                )
+
+            joint_cache = {}
+            for pair in sorted(set(resolved_pairs) | set(random_pairs)):
+                joint_cache[pair] = _ablate_positions_batched(
+                    model, spec, trial_tensors, layer, list(pair), method, target_class,
+                    train_mean=train_mean, resample_maps=trial_res_maps, batch_size=batch_size,
+                )
+
+            for pair_idx, (c_a, c_b) in enumerate(resolved_pairs):
+                r_a, r_b = random_pairs[pair_idx]
+                pair_label = f"c{c_a}+c{c_b}"
+                pa_list, la_list = single_cache[c_a]
+                pb_list, lb_list = single_cache[c_b]
+                pab_list, lab_list = joint_cache[(c_a, c_b)]
+                rpa_list, rla_list = single_cache[r_a]
+                rpb_list, rlb_list = single_cache[r_b]
+                rpab_list, rlab_list = joint_cache[(r_a, r_b)]
+
+                for i, position in enumerate(positions):
+                    image_id, _img, label = lookup[position]
+                    b_prob, b_logit = baseline_cache[position]
+                    sa_eff = float(pa_list[i] - b_prob)
+                    sb_eff = float(pb_list[i] - b_prob)
+                    j_eff = float(pab_list[i] - b_prob)
+                    na_prob = float(j_eff - (sa_eff + sb_eff))
+
+                    rsa_eff = float(rpa_list[i] - b_prob)
+                    rsb_eff = float(rpb_list[i] - b_prob)
+                    rj_eff = float(rpab_list[i] - b_prob)
+                    r_na_prob = float(rj_eff - (rsa_eff + rsb_eff))
+
+                    sa_leff = float(la_list[i] - b_logit)
+                    sb_leff = float(lb_list[i] - b_logit)
+                    j_leff = float(lab_list[i] - b_logit)
+                    na_logit = float(j_leff - (sa_leff + sb_leff))
+
+                    rsa_leff = float(rla_list[i] - b_logit)
+                    rsb_leff = float(rlb_list[i] - b_logit)
+                    rj_leff = float(rlab_list[i] - b_logit)
+                    r_na_logit = float(rj_leff - (rsa_leff + rsb_leff))
+
+                    rows.append({
+                        "trial": trial,
+                        "image_id": image_id,
+                        "group_id": group_lookup[position],
+                        "label": label,
+                        "channel_a": int(c_a),
+                        "channel_b": int(c_b),
+                        "pair_label": pair_label,
+                        "random_channel_a": int(r_a),
+                        "random_channel_b": int(r_b),
+                        "donor_id": trial_donor_ids[i],
+                        "baseline_prob": float(b_prob),
+                        "single_a_prob": float(pa_list[i]),
+                        "single_b_prob": float(pb_list[i]),
+                        "joint_prob": float(pab_list[i]),
+                        "single_a_effect": sa_eff,
+                        "single_b_effect": sb_eff,
+                        "joint_effect": j_eff,
+                        "nonadditivity": na_prob,
+                        "effect": na_prob,
+                        "random_nonadditivity": r_na_prob,
+                        "paired_nonadditivity_control_difference": float(na_prob - r_na_prob),
+                        "abs_nonadditivity": float(abs(na_prob)),
+                        "paired_abs_nonadditivity_control_difference": float(abs(na_prob) - abs(r_na_prob)),
+                        "baseline_logit": float(b_logit),
+                        "single_a_logit": float(la_list[i]),
+                        "single_b_logit": float(lb_list[i]),
+                        "joint_logit": float(lab_list[i]),
+                        "single_a_logit_effect": sa_leff,
+                        "single_b_logit_effect": sb_leff,
+                        "joint_logit_effect": j_leff,
+                        "logit_nonadditivity": na_logit,
+                        "random_logit_nonadditivity": r_na_logit,
+                        "paired_logit_nonadditivity_control_difference": float(na_logit - r_na_logit),
+                    })
+                    done += 1
+                    if progress:
+                        progress(done, total)
+
+        raw = pd.DataFrame(rows)
+        _pair_df, report = summarize_interactions(
+            raw, seed=seed + 2000, bootstrap_draws=bootstrap_draws, baseline_mode=method
+        )
+        configuration = {
+            "model": spec.name, "factory": spec.factory,
+            "checkpoint_sha256": file_hash(spec.checkpoint), "dataset": dataset.entry["id"],
+            "layer": layer_name, "target_class": target, "kind": "interaction",
+            "sample_size": sample_size, "repeats": repeats, "seed": seed,
+            "reference_size": reference_size if needs_train_ref else None,
+            "reference_ids": reference_ids, "probe_validation_ids": [],
+            "selected_content_sha256": {name: sha256("".join(sorted(digests)).encode()).hexdigest()
+                                        for name, digests in named_digests.items()},
+            "test_ids_by_trial": [[lookup[p][0] for p in trial] for trial in test_positions],
+            "channels": selected, "channel_count": len(selected),
+            "pairs": [[int(a), int(b)] for a, b in resolved_pairs],
+            "method": method, "baseline_mode": method,
+            "alpha": None,
+            "bootstrap_draws": bootstrap_draws,
+            "preprocessing": {"input_size": spec.input_size, "channels": spec.input_channels,
+                              "mean": spec.mean, "std": spec.std},
+        }
+        return raw, report, configuration
     test_map_cache = None
     if kind == "patching":
         captured_maps = _capture_maps_batched(model, layer, unique_tensors, batch_size=batch_size)
@@ -477,9 +975,16 @@ def run_experiment(model, spec, dataset, layer_name, target_class,
                 random_donor_id = donor_id
             elif kind == "patching":
                 alternatives = [p for p in positions if p != position]
-                opposite = [p for p in alternatives if labels[p] != label]
+                alt_counts = {}
+                for p in alternatives:
+                    lbl = labels[p]
+                    alt_counts[lbl] = alt_counts.get(lbl, 0) + 1
+                opposite = [
+                    p for p in alternatives
+                    if labels[p] != label and alt_counts[labels[p]] >= 2
+                ]
                 if not opposite:
-                    raise ValueError("Each patch recipient needs an opposite-label donor in its trial")
+                    raise ValueError("Each patch recipient needs an opposite-label donor with a same-label matched control in its trial")
                 donor_pos = int(rng.choice(opposite))
                 random_pool = [p for p in alternatives
                                if p != donor_pos and labels[p] == labels[donor_pos]]
@@ -596,11 +1101,67 @@ def run_experiment(model, spec, dataset, layer_name, target_class,
         "bootstrap_draws": bootstrap_draws,
         "preprocessing": {"input_size": spec.input_size, "channels": spec.input_channels,
                           "mean": spec.mean, "std": spec.std}}
+    if kind == "concept" and (tune_c or int(stability_resamples) != 10):
+        configuration["tune_c"] = bool(tune_c)
+        if tune_c:
+            configuration["c_grid"] = [float(c) for c in sorted(set(c_grid))]
+        configuration["stability_resamples"] = int(stability_resamples)
     return raw, report, configuration
 
 
 def summary_png(report):
     """Small exportable figure showing the estimate and both bootstrap intervals."""
+    if report.get("kind") == "interaction" and report.get("top_pairs"):
+        pairs = list(reversed(report["top_pairs"][:10]))
+        y = np.arange(len(pairs))
+        labels = [p["pair_label"] for p in pairs]
+        fig_height = max(3.2, 0.45 * len(pairs) + 1.4)
+        fig, (ax_logit, ax_prob) = plt.subplots(1, 2, figsize=(9.2, fig_height), sharey=True)
+
+        logit_means = np.array([p["mean_logit_nonadditivity"] for p in pairs], dtype=float)
+        logit_lows = np.array([p["logit_nonadditivity_ci_low"] for p in pairs], dtype=float)
+        logit_highs = np.array([p["logit_nonadditivity_ci_high"] for p in pairs], dtype=float)
+        logit_rand = logit_means - np.array(
+            [p["mean_paired_logit_control_difference"] for p in pairs], dtype=float
+        )
+        ax_logit.errorbar(
+            logit_means, y,
+            xerr=[np.maximum(0.0, logit_means - logit_lows),
+                  np.maximum(0.0, logit_highs - logit_means)],
+            fmt="o", color="#176a84", capsize=3, label="Selected pair (95% CI)",
+        )
+        ax_logit.scatter(logit_rand, y, marker="x", color="#999999", s=36, label="Matched random pair")
+        ax_logit.axvline(0, color="#777", linewidth=1)
+        ax_logit.set(yticks=y, yticklabels=labels, xlabel="Logit nonadditivity (95% CI)")
+        ax_logit.legend(loc="best", fontsize=8)
+
+        prob_means = np.array([p["mean_nonadditivity"] for p in pairs], dtype=float)
+        prob_lows = np.array([p["nonadditivity_ci_low"] for p in pairs], dtype=float)
+        prob_highs = np.array([p["nonadditivity_ci_high"] for p in pairs], dtype=float)
+        prob_rand = prob_means - np.array(
+            [p["mean_paired_control_difference"] for p in pairs], dtype=float
+        )
+        ax_prob.errorbar(
+            prob_means, y,
+            xerr=[np.maximum(0.0, prob_means - prob_lows),
+                  np.maximum(0.0, prob_highs - prob_means)],
+            fmt="o", color="#b84a39", capsize=3, label="Selected pair (95% CI)",
+        )
+        ax_prob.scatter(prob_rand, y, marker="x", color="#999999", s=36, label="Matched random pair")
+        ax_prob.axvline(0, color="#777", linewidth=1)
+        ax_prob.set(xlabel="Probability nonadditivity (95% CI)")
+        ax_prob.legend(loc="best", fontsize=8)
+
+        fig.suptitle(
+            f"Paired feature nonadditivity ({report.get('bootstrap_unit', 'image_id')} bootstrap)",
+            fontsize=10,
+        )
+        fig.tight_layout()
+        stream = BytesIO()
+        fig.savefig(stream, format="png", dpi=150)
+        plt.close(fig)
+        return stream.getvalue()
+
     fig, ax = plt.subplots(figsize=(6, 3.4))
     estimates = [report["mean_effect"], report["mean_paired_control_difference"]]
     lows = [report["effect_ci_low"], report["control_difference_ci_low"]]
@@ -658,7 +1219,8 @@ def _save_archive(configuration, deterministic_payloads, provenance_dict,
 
 
 def save_experiment(raw, report, configuration, root=None,
-                    provenance=None, spec=None, dataset=None, device="cpu"):
+                    provenance=None, spec=None, dataset=None, device="cpu",
+                    pair_summary=None):
     """Keep completed results without overwriting a prior run."""
     payloads = {
         "per_image.csv": raw.to_csv(index=False).encode("utf-8"),
@@ -666,6 +1228,15 @@ def save_experiment(raw, report, configuration, root=None,
         "comparison.png": summary_png(report),
         "config.json": json.dumps(configuration, indent=2).encode("utf-8"),
     }
+    if configuration.get("kind") == "interaction" or report.get("kind") == "interaction":
+        if pair_summary is None:
+            pair_summary, _ = summarize_interactions(
+                raw,
+                seed=int(configuration.get("seed", 42)) + 2000,
+                bootstrap_draws=int(configuration.get("bootstrap_draws", 500)),
+                baseline_mode=configuration.get("baseline_mode", configuration.get("method")),
+            )
+        payloads["pair_summary.csv"] = pair_summary.to_csv(index=False).encode("utf-8")
     prov = provenance if provenance is not None else build_provenance(
         configuration, spec=spec, dataset=dataset, device=device
     )
@@ -703,6 +1274,7 @@ def save_ranking_stability(draws_df, channel_df, configuration,
 
 
 _SAVED_FILES = ("config.json", "summary.json", "per_image.csv", "comparison.png")
+_INTERACTION_FILES = ("config.json", "summary.json", "pair_summary.csv", "per_image.csv", "comparison.png")
 _STABILITY_FILES = ("config.json", "summary.json", "channel_stability.csv", "ranking_draws.csv")
 _PNG_HEADER = b"\x89PNG\r\n\x1a\n"
 _SUMMARY_NUMERIC_FIELDS = (
@@ -722,6 +1294,10 @@ _SUMMARY_OPTIONAL_NUMERIC_FIELDS = (
     "mean_paired_logit_control_difference",
     "logit_control_difference_ci_low", "logit_control_difference_ci_high",
     "logit_control_p_value",
+    "n_pairs_tested", "repeats", "n_pairs_prob_fdr_lt_05", "n_pairs_logit_fdr_lt_05",
+    "selected_c", "stability_resamples",
+    "direction_stability_mean_cosine", "direction_stability_std_cosine",
+    "direction_stability_min_cosine", "direction_cosine_to_full_mean",
 )
 
 
@@ -789,14 +1365,19 @@ def _read_saved_run(path):
             "ranking_draws": draws_df,
             "provenance": provenance,
         }
-    missing = [name for name in _SAVED_FILES if not (path / name).is_file()]
+    is_interaction = config.get("kind") == "interaction"
+    required_files = _INTERACTION_FILES if is_interaction else _SAVED_FILES
+    missing = [name for name in required_files if not (path / name).is_file()]
     if missing:
         raise ValueError(f"Missing required experiment files: {', '.join(missing)}")
     summary = json.loads((path / "summary.json").read_text(encoding="utf-8"))
     _validate_summary(summary)
     per_image = pd.read_csv(path / "per_image.csv")
     if "effect" not in per_image.columns:
-        raise ValueError("per_image.csv is missing the effect column")
+        if "nonadditivity" in per_image.columns:
+            per_image["effect"] = per_image["nonadditivity"]
+        else:
+            raise ValueError("per_image.csv is missing the effect column")
     try:
         effects = pd.to_numeric(per_image["effect"], errors="raise")
     except Exception as exc:
@@ -804,6 +1385,16 @@ def _read_saved_run(path):
     if not np.isfinite(effects.to_numpy(dtype=float)).all():
         raise ValueError("per_image.csv contains non-finite effect values")
     per_image["effect"] = effects.astype(float)
+    pair_summary = None
+    if is_interaction:
+        pair_summary = pd.read_csv(path / "pair_summary.csv")
+        req_pair_cols = {
+            "channel_a", "channel_b", "pair_label",
+            "mean_nonadditivity", "mean_logit_nonadditivity",
+            "fdr_q_value", "logit_fdr_q_value",
+        }
+        if not req_pair_cols <= set(pair_summary.columns):
+            raise ValueError("pair_summary.csv is missing required columns")
     png_bytes = (path / "comparison.png").read_bytes()
     if not png_bytes.startswith(_PNG_HEADER):
         raise ValueError("comparison.png is missing or not a valid PNG")
@@ -812,7 +1403,7 @@ def _read_saved_run(path):
             img.verify()
     except Exception as exc:
         raise ValueError(f"comparison.png is corrupted: {exc}") from exc
-    return {
+    loaded = {
         "run_dir": path.name,
         "path": path,
         "kind": str(config.get("kind", "ablation")),
@@ -822,6 +1413,9 @@ def _read_saved_run(path):
         "comparison_png": png_bytes,
         "provenance": provenance,
     }
+    if pair_summary is not None:
+        loaded["pair_summary"] = pair_summary
+    return loaded
 
 
 def list_saved_experiments(root=None):
@@ -841,7 +1435,12 @@ def list_saved_experiments(root=None):
             config = json.loads(config_path.read_text(encoding="utf-8"))
             if not isinstance(config, dict):
                 raise ValueError("config.json must be a JSON object")
-            required = _STABILITY_FILES if _is_ranking_stability_config(config) else _SAVED_FILES
+            if _is_ranking_stability_config(config):
+                required = _STABILITY_FILES
+            elif config.get("kind") == "interaction":
+                required = _INTERACTION_FILES
+            else:
+                required = _SAVED_FILES
             missing = [name for name in required if not (path / name).is_file()]
             if missing:
                 raise ValueError(f"Missing required experiment files: {', '.join(missing)}")

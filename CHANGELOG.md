@@ -2,6 +2,36 @@
 
 All notable changes to MedCNN Inspector are documented in this file.
 
+## [0.3.0] - 2026-12-13
+
+### Dataset-Level Feature Interactions
+- Added `kind="interaction"` to `run_experiment()` in `medcnn/general_experiments.py` supporting `zero`, `training_mean`, and `resample` baselines, explicit `channels`/`pairs` or leak-free train-only top-$k$ channel selection, per-trial single-channel and joint caching, batched CPU evaluation, and matched random-pair controls.
+- Added `summarize_interactions()` computing pair-level and run-level nonadditivity ($\Delta_{a,b} - (\Delta_a + \Delta_b)$) in both **logit space** and **probability space**, `group_id` cluster-aware bootstrapping, Benjamini–Hochberg FDR across tested pairs (`pair_summary.csv`), and side-by-side logit/probability forest plots in `summary_png()`.
+- Wired `kind="interaction"` across `save_experiment()` / `load_saved_experiment()`, **Dataset Experiments**, **Saved experiments**, and `medcnn-run validate` / `experiment` / `sweep`.
+
+### Concept Probe Diagnostics & Orthogonal Controls
+- Added `concept_direction_stability()` in `medcnn/concepts.py` measuring pairwise cosine stability across stratified fit-split resamples (with graceful bootstrap fallback on tiny class counts) and integrated additive stability metrics into `fit_concept()` and `run_experiment(..., kind="concept")`.
+- Added opt-in leak-free regularization (`C`) tuning (`tune_c=True`, `c_grid`) using stratified K-fold CV strictly inside the fit split in `fit_concept()` and strictly on `train → val` in `run_experiment(..., kind="concept")`, preserving exact v0.2.0 default behavior and config fingerprints when `tune_c=False`.
+- Added `orthogonalize_direction()` and `fit_class_direction_reference()`, and extended `concept_intervention(..., reference_direction=...)` and **Concept Explorer** (`medcnn/ui/concepts.py`) with class-direction collinearity diagnostics and a matched-norm orthogonalized shift control.
+
+### Multi-Run Comparator, Vector Figures & `medcnn-run report`
+- Added `medcnn/reporting.py` (`build_comparison`, `resolve_sweep_runs`, `forest_plot_figure`, `layer_baseline_profile_figure`, `figure_bytes`, `render_markdown_report`, `render_html_report`, `export_report_bundle`) generating zero-inference cross-run comparison tables, provenance divergence audits, publication-ready vector `SVG`/`PDF` and 300-DPI `PNG` figures, and XSS-escaped self-contained offline HTML + Markdown reports across all experiment kinds (including legacy `v0.1.0-beta` archives).
+- Added `medcnn-run report` (`--runs` or `--sweep-dir`, `--out-dir`, `--formats`, `--figure-formats`) in `medcnn/cli.py`.
+- Added **Workspace → Saved experiments → Compare saved runs** (`medcnn/ui/comparator.py`) for read-only multi-run comparison and one-click vector/report downloads without loading models or running inference.
+
+### CLI Pre-Flight Validation, Modular UI & Multi-OS CI
+- Modularized `medcnn/workbench_ui.py` (903 → 243 lines) into focused page modules under `medcnn/ui/` (`common`, `inspector`, `discovery`, `patching`, `concepts`, `interactions`, `experiments`, `comparator`) while preserving `workbench_ui.py` as a backward-compatible facade.
+- Added dry-run pre-flight validator `medcnn-run validate --config <path.json>` checking JSON schema, checkpoint/model compatibility, dataset source-file integrity, 4D single-call layers, and split class balances without writing archive directories.
+- Added cross-OS / multi-Python CI matrix in `.github/workflows/ci-matrix.yml` (Ubuntu Python 3.10 & 3.12 + Windows Python 3.12) alongside the pinned Python 3.14 `.github/workflows/ubuntu-release-gate.yml`.
+
+### Cross-Architecture & Multiclass Benchmarks
+- Added `examples/benchmarks/run_benchmarks.py` (with offline `--smoke-test` mode) and `examples/benchmarks/README.md`, plus verified 4-backbone PneumoniaMNIST (`resnet18`, `densenet121`, `efficientnet_b0`, `vgg16`) and 7-class DermaMNIST benchmark tables in `medcnn/docs/BENCHMARKS.md`.
+
+### Statistical & Reliability Hardening
+- Added float32 rounding-noise floor (`zero_tol=1e-5`) to `paired_sign_flip_pvalue()` and `paired_cohens_dz()` in `medcnn/stats.py` preventing mathematically zero linear-head residuals (`~1e-7`–`2e-6`) from producing spurious small p-values or inflated Cohen's $d_z$.
+- Fixed multiclass `kind="patching"` donor selection in `medcnn/general_experiments.py` to exclude singleton rare classes from the opposite-label donor pool so matched same-label controls always exist; aligned `medcnn-run validate` bounds (`bootstrap_draws >= 100` and per-class patching counts).
+- Fixed integer/missing `n_units` formatting in `medcnn/reporting.py` for mixed comparisons containing `ranking_stability` archives.
+
 ## [0.2.0] - 2026-12-06
 
 ### Statistical & Mechanistic Rigor

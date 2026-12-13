@@ -38,6 +38,8 @@ jobs:
           cd "$(mktemp -d)"
           python -c "import medcnn; from medcnn.catalog import list_models; print(medcnn.__version__, medcnn.__file__); print(len(list_models()))"
           medcnn-run --help > /dev/null
+          medcnn-run validate --help > /dev/null
+          medcnn-run report --help > /dev/null
       - name: Run standalone tests without checkpoints or datasets
         run: python -m pytest -q -p no:unraisableexception
       - name: Launch Streamlit and check health endpoint

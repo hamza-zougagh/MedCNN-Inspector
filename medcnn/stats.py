@@ -38,12 +38,14 @@ def benjamini_hochberg(p_values):
     return result
 
 
-def paired_sign_flip_pvalue(diffs, n_permutations=10_000, seed=42):
+def paired_sign_flip_pvalue(diffs, n_permutations=10_000, seed=42, zero_tol=1e-5):
     """Two-sided paired sign-flip permutation p-value for mean(diffs) != 0.
 
     Uses exact enumeration of all 2^n sign flips when n <= 12, and a
     deterministic Monte Carlo sign-flip test when n > 12 (with +1/+1
     Phipson-Smyth smoothing so p-values remain strictly positive).
+    Returns 1.0 when all observations lie within ``zero_tol`` of zero to guard
+    against spurious p-values from float32 rounding residuals.
     """
     values = np.asarray(diffs, dtype=float)
     if values.ndim != 1 or not np.isfinite(values).all():
@@ -52,7 +54,7 @@ def paired_sign_flip_pvalue(diffs, n_permutations=10_000, seed=42):
     if n == 0:
         return None
     observed = abs(float(values.mean()))
-    if observed == 0.0:
+    if observed == 0.0 or float(np.max(np.abs(values))) <= float(zero_tol) or observed <= float(zero_tol):
         return 1.0
     tol = 1e-12
     if n <= 12:
@@ -70,16 +72,19 @@ def paired_sign_flip_pvalue(diffs, n_permutations=10_000, seed=42):
     return float((exceed + 1) / (int(n_permutations) + 1))
 
 
-def paired_cohens_dz(diffs):
+def paired_cohens_dz(diffs, *, zero_tol=1e-5):
     """Standardized paired effect size d_z = mean(diffs) / sd(diffs, ddof=1).
 
-    Returns None when n < 2 or the sample standard deviation is zero.
+    Returns None when n < 2, all differences lie within ``zero_tol`` of zero,
+    or the sample standard deviation is within ``zero_tol`` of zero.
     """
     values = np.asarray(diffs, dtype=float)
     if values.ndim != 1 or values.size < 2 or not np.isfinite(values).all():
         return None
+    if float(np.max(np.abs(values))) <= float(zero_tol):
+        return None
     sd = float(values.std(ddof=1))
-    if sd == 0.0 or not np.isfinite(sd):
+    if sd <= float(zero_tol) or not np.isfinite(sd):
         return None
     return float(values.mean() / sd)
 

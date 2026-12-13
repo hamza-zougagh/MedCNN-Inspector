@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "medcnn-inspector"
-version = "0.2.0"
+version = "0.3.0"
 description = "Model-agnostic 2D CNN feature inspection and controlled interventions"
 readme = "medcnn/docs/README.md"
 requires-python = ">=3.10"
@@ -28,7 +28,7 @@ medcnn-experiment = "medcnn.experiment:main"
 medcnn-run = "medcnn.cli:main"
 
 [tool.setuptools]
-packages = ["medcnn", "medcnn.docs"]
+packages = ["medcnn", "medcnn.ui", "medcnn.docs"]
 include-package-data = false
 
 [tool.setuptools.package-data]

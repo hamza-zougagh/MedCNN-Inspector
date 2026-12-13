@@ -112,11 +112,13 @@ def test_cli_experiment_matches_library_bit_for_bit(tmp_path, capsys, kind, meth
         loaded["per_image"],
         pd.read_csv(saved_dir / "per_image.csv"),
     )
-    # Compare numerical columns bit-for-bit against library raw DataFrame
+    # Compare serialized CSV bit-for-bit AND numerical columns within float64 CSV round-trip precision
+    # (pandas 2.2 on Python 3.10 uses a fast C float parser that can differ by 1 float64 ULP ~5.5e-17).
+    assert (saved_dir / "per_image.csv").read_bytes() == lib_raw.to_csv(index=False).encode("utf-8")
     for col in ("baseline", "intervened", "effect", "random_effect",
                 "baseline_logit", "intervened_logit", "logit_effect"):
         np.testing.assert_allclose(loaded["per_image"][col].to_numpy(),
-                                   lib_raw[col].to_numpy(), rtol=0, atol=0)
+                                   lib_raw[col].to_numpy(), rtol=0, atol=1e-15)
 
     prov = loaded["provenance"]
     assert prov is not None
